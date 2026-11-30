@@ -25,6 +25,35 @@ from weis.control.tmd import TMD_group
 from rosco.toolbox.inputs.validation import load_rosco_yaml
 from wisdem.inputs import load_yaml
 from wisdem.commonse.cylinder_member import get_nfull
+import inspect
+import textwrap
+import wisdem.commonse.cylinder_member as cm
+
+
+def trim_rectangular_members_to_clear_length():
+    # TEMPORARY WORKAROUND, NOT STANDARD PRACTICE: WISDEM only removes the mass inside
+    # the columns (ghost sections) for circular members, so rectangular members such as
+    # pontoons are over-counted. This patches the WISDEM source at import time.
+    # Remove it once WISDEM handles rectangular members properly.
+    anchor = "    # Only limited to circular member for now.\n"
+    trim = (
+        "    rho[s_section < s_ghost1] = 0.0\n"
+        "    rho[s_section > s_ghost2] = 0.0\n"
+    )
+
+    source = textwrap.dedent(inspect.getsource(cm.MemberComplex.add_main_sections))
+
+    if anchor not in source:
+        print("WARNING: MemberComplex.add_main_sections has changed, rectangular ghost "
+              "trimming patch not applied. Check whether WISDEM already fixes this.")
+        return
+
+    namespace = {}
+    exec(source.replace(anchor, anchor + trim), vars(cm), namespace)
+    cm.MemberComplex.add_main_sections = namespace["add_main_sections"]
+
+
+trim_rectangular_members_to_clear_length()
 
 from weis.aeroelasticse.openmdao_qblade import QBLADELoadCases
 from weis.aeroelasticse.tower_fatigue_post import TowerFatiguePostFrame
