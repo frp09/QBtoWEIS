@@ -1,11 +1,34 @@
 cff-version: 1.2.0
-message: "If you use this software, please cite it as below."
+message: "If you use this software, please cite both the original QBtoWEIS software and this modified version using the metadata from this file."
+title: "QBtoWEIS (UNIFI Branch)"
+version: "1.0.0"
+date-released: "2026-12-16"
+license: "Apache-2.0"
+repository-code: "https://github.com/frp09/QBtoWEIS"
+abstract: >-
+  Modified branch of QBtoWEIS incorporating maximum aerodynamic thrust constraints
+  and mixed-fidelity optimization capabilities for fatigue-aware tower design
+  and support for rectangular pontoons
 authors:
+  - family-names: "Papi"
+    given-names: "Francesco"
+    affiliation: "Università degli Studi di Firenze"
+    orcid: "https://orcid.org/0000-0002-5723-7805"
+  - family-names: "Giuliani"
+    given-names: "Irene"
+    affiliation: "Università degli Studi di Firenze"
+    orcid: "https://orcid.org/0009-0006-1364-9636"
   - family-names: "Behrens de Luna"
     given-names: "Robert"
-    orcid: "0000-0002-0360-7399"
-title: "QBtoWEIS"
-version: "1.1.0"
-doi: 10.5281/zenodo.16964579
-date-released: "2025-08-27"
-repository-code: "https://github.com/rbehrensdeluna/QBtoWEIS"
+    orcid: "https://orcid.org/0000-0002-0360-7399"
+references:
+  - type: software
+    title: "QBtoWEIS"
+    authors:
+      - family-names: "Behrens de Luna"
+        given-names: "Robert"
+        orcid: "https://orcid.org/0000-0002-0360-7399"
+    version: "1.1.0"
+    date-released: "2025-08-27"
+    doi: "10.5281/zenodo.16964579"
+    repository-code: "https://github.com/rbehrensdeluna/QBtoWEIS"

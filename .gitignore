@@ -102,6 +102,10 @@ Thumbs.db
 ####################
 .idea/
 
+# Local tooling environments
+.conda/
+.claude/
+
 # Openfast
 *.outb
 *.out
