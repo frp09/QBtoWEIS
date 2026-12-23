@@ -24,7 +24,7 @@ dependencies:
   - pyarrow
   - wisdem==3.19.0
   - pip:
-    - fatpack
+    - fatpack>=0.8.1
     - jenn
     - dash-bootstrap-components
     - dash-mantine-components

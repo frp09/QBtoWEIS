@@ -41,7 +41,7 @@ classifiers = [  # Optional
 ]
 
 dependencies = [
-  "fatpack",
+  "fatpack>=0.8.1",
   "marmot-agents>=0.2.5",
   "mat4py",
   "moorpy",
