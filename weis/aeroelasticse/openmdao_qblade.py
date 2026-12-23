@@ -110,7 +110,10 @@ class QBLADELoadCases(ExplicitComponent):
         self.mooring_fatigue_options = damage_constraints.get("mooring_fatigue", {})
         self.mooring_fatigue_active = bool(self.mooring_fatigue_options.get("flag", False))
         self.tower_fatigue_active = bool(modopt.get("TowerFatigue", {}).get("flag", False))
-        self.fatigue_requested = self.tower_fatigue_active or self.mooring_fatigue_active
+        self.monopile_fatigue_active = bool(modopt.get("MonopileFatigue", {}).get("flag", False))
+        # Tower and monopile fatigue share the saved time series and case metadata.
+        self.support_fatigue_active = self.tower_fatigue_active or self.monopile_fatigue_active
+        self.fatigue_requested = self.support_fatigue_active or self.mooring_fatigue_active
         self._qblade_case_name_to_id = {}
         self._qblade_result_names = ()
         self._fatigue_case_ids = ()
@@ -119,9 +122,9 @@ class QBLADELoadCases(ExplicitComponent):
         if self.fatigue_requested:
             configured_dlc_labels = [str(dlc.get("DLC")) for dlc in modopt.get("DLC_driver", {}).get("DLCs", [])]
             if (not modopt["QBlade"]["simulation"].get("DLCGenerator", False) or "Custom" not in configured_dlc_labels):
-                raise ValueError(f"Tower or mooring fatigue requires DLCGenerator=True and at least one Custom DLC. Configured DLCs: {configured_dlc_labels}")
+                raise ValueError(f"Tower, monopile or mooring fatigue requires DLCGenerator=True and at least one Custom DLC. Configured DLCs: {configured_dlc_labels}")
             if modopt["QBlade"]["Turbine"].get("NOSTRUCTURE", False):
-                raise ValueError("Tower or mooring fatigue requires QBlade structural outputs; NOSTRUCTURE must be False.")
+                raise ValueError("Tower, monopile or mooring fatigue requires QBlade structural outputs; NOSTRUCTURE must be False.")
 
         self.mooring_fatigue_stations = tuple(
             modopt.get("QBlade", {})
@@ -520,6 +523,7 @@ class QBLADELoadCases(ExplicitComponent):
         self.add_discrete_output('tower_fatigue_case_probability', val=())
         self.add_discrete_output('tower_fatigue_case_files',      val=())
         self.add_discrete_output('tower_fatigue_load_channels',   val=())
+        self.add_discrete_output('monopile_fatigue_load_channels', val=())
 
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         print("############################################################")
@@ -540,10 +544,10 @@ class QBLADELoadCases(ExplicitComponent):
             if (modopt_top["flags"]["mooring"] and not modopt_top["QBlade"]["from_qblade"]):
                 outputs = self._update_mooring_constraints(inputs, outputs)      
                 
-            if modopt_top.get("TowerFatigue", {}).get("flag", False):
+            if self.support_fatigue_active:
                 if self._frozen_tower_fatigue_metadata is None:
                     raise ValueError(
-                        "freeze_loads is active with TowerFatigue.flag=True, but no tower "
+                        "freeze_loads is active with tower or monopile fatigue, but no "
                         "fatigue metadata snapshot exists. A fresh QBlade evaluation must "
                         "complete before freeze_loads can be used with TowerFatigue."
                     )
@@ -2588,11 +2592,8 @@ class QBLADELoadCases(ExplicitComponent):
             if self.options['modeling_options']['flags']['tower']:
                 outputs = self.get_tower_loading(uls_summary_stats, uls_extreme_table, inputs, outputs)
             if modopt['flags']['monopile']:
-                try:
-                    outputs = self.get_monopile_loading(summary_stats, extreme_table, inputs, outputs)
-                except Exception as e:
-                    logger.error(f"[MONOPILE LOADING] Error in get_monopile_loading: {e}", exc_info=True)
-                    return outputs
+                # No try/except: zero loads would silently satisfy every strength constraint.
+                outputs = self.get_monopile_loading(uls_summary_stats, uls_extreme_table, inputs, outputs)
 
             if modopt['flags']['mooring']:
                 try:
@@ -2636,7 +2637,7 @@ class QBLADELoadCases(ExplicitComponent):
             # Populate tower fatigue discrete metadata.
             # Guarded by TowerFatigue.flag AND save_timeseries — the .p files must
             # already exist before this block records their paths.
-            if (modopt.get("TowerFatigue", {}).get("flag", False)
+            if (self.support_fatigue_active
                     and modopt['General']['qblade_configuration']['save_timeseries']):
 
                 ts_dir = os.path.join(
@@ -2692,22 +2693,30 @@ class QBLADELoadCases(ExplicitComponent):
                 discrete_outputs['tower_fatigue_case_names']      = tuple(_case_names)
                 discrete_outputs['tower_fatigue_case_probability'] = tuple(_case_prob)
                 discrete_outputs['tower_fatigue_case_files']      = tuple(_case_files)
-                discrete_outputs['tower_fatigue_load_channels']   = tuple(
-                    self._build_qblade_tower_fatigue_load_channels()
-                )
+                if self.tower_fatigue_active:
+                    discrete_outputs['tower_fatigue_load_channels'] = tuple(
+                        self._build_qblade_tower_fatigue_load_channels()
+                    )
+                if self.monopile_fatigue_active:
+                    discrete_outputs['monopile_fatigue_load_channels'] = tuple(
+                        self._build_qblade_monopile_fatigue_load_channels(
+                            inputs['monopile_z_full'], self._monopile_mudline_z(inputs)
+                        )
+                    )
 
             # Fixed-load outer-loop: capture outputs so they can be returned frozen on
             # subsequent optimizer evaluations.  This runs unconditionally when
             # freeze_loads is True so that the snapshot is always current.
             if modopt['QBlade']['freeze_loads']:
                 self._frozen_outputs = {name: np.copy(outputs[name]) for name in outputs}
-                if modopt.get("TowerFatigue", {}).get("flag", False):
+                if self.support_fatigue_active:
                     _tf_keys = (
                         "tower_fatigue_ts_dir",
                         "tower_fatigue_case_names",
                         "tower_fatigue_case_probability",
                         "tower_fatigue_case_files",
                         "tower_fatigue_load_channels",
+                        "monopile_fatigue_load_channels",
                     )
                     self._frozen_tower_fatigue_metadata = {
                         k: copy.deepcopy(discrete_outputs[k]) for k in _tf_keys
@@ -3435,6 +3444,12 @@ class QBLADELoadCases(ExplicitComponent):
         
         return outputs
 
+    @staticmethod
+    def _monopile_mudline_z(inputs):
+        """Mudline in monopile_z_full coordinates, which start at the pile base (WISDEM local z)."""
+        z_full, z_msl = inputs['monopile_z_full'], inputs['monopile_z']
+        return float(z_full[0] - z_msl[0] - inputs['water_depth'][0])
+
     def get_monopile_loading(self, sum_stats, extreme_table, inputs, outputs):
         """
         Find the loading along the monopile length.
@@ -3445,24 +3460,13 @@ class QBLADELoadCases(ExplicitComponent):
         extreme_table : dict
         """
 
-        monopile_chans_Fx = []
-        monopile_chans_Fy = []
-        monopile_chans_Fz = []
-        monopile_chans_Mx = []
-        monopile_chans_My = []
-        monopile_chans_Mz = []
-        
-        for idx, member in enumerate (self.qb_vt['QBladeOcean']['SUB_Sensors']):
-            if idx == len(self.qb_vt['QBladeOcean']['SUB_Sensors']) - 1:
-                rel_member_pos = 1
-            else:
-                rel_member_pos = 0
-            monopile_chans_Fx += [f"X_l For. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_Fy += [f"Y_l For. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_Fz += [f"Z_l For. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_Mx += [f"X_l Mom. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_My += [f"Y_l Mom. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_Mz += [f"Z_l Mom. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
+        names = self._qblade_monopile_sensor_names()
+        monopile_chans_Fx = [f"X_l For. {n}" for n in names]
+        monopile_chans_Fy = [f"Y_l For. {n}" for n in names]
+        monopile_chans_Fz = [f"Z_l For. {n}" for n in names]
+        monopile_chans_Mx = [f"X_l Mom. {n}" for n in names]
+        monopile_chans_My = [f"Y_l Mom. {n}" for n in names]
+        monopile_chans_Mz = [f"Z_l Mom. {n}" for n in names]
 
         max_chan   = "Y_l Mom. SUB_member_0 pos 0.000"
 
@@ -3486,7 +3490,7 @@ class QBLADELoadCases(ExplicitComponent):
 
         z_full = inputs['monopile_z_full']
         z_sec, _ = util.nodal2sectional(z_full)
-        mudline = -float(inputs['water_depth'])
+        mudline = self._monopile_mudline_z(inputs)
         # Sensors span only the exposed pile; embedded nodes have no QBlade
         # load solution. Extend the mudline loads below the rigid support.
         z = np.clip((z_sec - mudline) / (z_full[-1] - mudline), 0.0, 1.0)
@@ -3709,6 +3713,37 @@ class QBLADELoadCases(ExplicitComponent):
         channels.append("Y_tt Mom. TWR Top Constr.")
         return channels
 
+    def _qblade_monopile_sensor_names(self):
+        """QBlade member/position suffix of each monopile sensor, mudline upwards."""
+        sensors = self.qb_vt['QBladeOcean']['SUB_Sensors']
+        return [f"SUB_member_{member-1} pos {int(i == len(sensors) - 1):.3f}"
+                for i, member in enumerate(sensors)]
+
+    def _build_qblade_monopile_fatigue_load_channels(self, z_full, mudline):
+        """Load channels for the monopile instance of TowerFatiguePostFrame.
+
+        Positions are normalized from the pile base (0) to the top (1), as for the tower.
+        QBlade has no loads for the embedded pile, so its sections are given the mudline
+        loads, as for the strength checks in get_monopile_loading.
+        """
+        mud = (mudline - z_full[0]) / (z_full[-1] - z_full[0])
+        # Clipped: round-off above 1 would make the fatigue component read metres.
+        positions = [float(np.clip(mud + s * (1.0 - mud), 0.0, 1.0)) for s in self.Z_out_QBO_mpl]
+        names = self._qblade_monopile_sensor_names()
+        if z_full[0] < mudline - 1.0e-6:
+            positions.insert(0, 0.0)
+            names.insert(0, names[0])
+
+        return [
+            {
+                "twr_sec_pos": float(pos),
+                "keys": {"Fz": f"Z_l For. {name}", "Mx": f"X_l Mom. {name}", "My": f"Y_l Mom. {name}"},
+                "scale_to_si": {"Fz": 1.0e3, "Mx": 1.0e3, "My": 1.0e3},
+                "units": {"Fz": "kN", "Mx": "kNm", "My": "kNm"},
+            }
+            for pos, name in zip(positions, names)
+        ]
+
     def _build_qblade_tower_fatigue_load_channels(self):
         """Return the tower_fatigue_load_channels list for TowerFatiguePostFrame.
 
@@ -3796,8 +3831,14 @@ class QBLADELoadCases(ExplicitComponent):
         # When a user filter is active and TowerFatigue analysis is enabled,
         # protect the required fatigue load channels from being filtered out.
         # When no filter is active the full timeseries is saved anyway — no action needed.
-        if channels_no_unit and self.options["modeling_options"].get("TowerFatigue", {}).get("flag", False):
-            for _ch in self._build_qblade_tower_fatigue_required_channels():
+        if channels_no_unit and self.support_fatigue_active:
+            required = []
+            if self.tower_fatigue_active:
+                required += self._build_qblade_tower_fatigue_required_channels()
+            if self.monopile_fatigue_active:
+                required += [f"{c} {m}" for m in self._qblade_monopile_sensor_names()
+                             for c in ("Z_l For.", "X_l Mom.", "Y_l Mom.")]
+            for _ch in required:
                 if _ch not in channels_no_unit:
                     channels_no_unit.append(_ch)
 
@@ -3826,14 +3867,14 @@ class QBLADELoadCases(ExplicitComponent):
                 if filtered_timeseries:
                     output = OpenFASTOutput.from_dict(filtered_timeseries, self.QBLADE_namingOut)
                     output.df.to_pickle(os.path.join(save_dir, case_name + '.p'))
-                    if self.options["modeling_options"].get("TowerFatigue", {}).get("flag", False):
+                    if self.support_fatigue_active:
                         output.df.to_parquet(os.path.join(save_dir, case_name + '.parquet'), compression="zstd")
 
             # Only save the original timeseries if no filter is applied
             if not channels_no_unit:
                 output = OpenFASTOutput.from_dict(timeseries, self.QBLADE_namingOut)
                 output.df.to_pickle(os.path.join(save_dir, case_name + '.p'))
-                if self.options["modeling_options"].get("TowerFatigue", {}).get("flag", False):
+                if self.support_fatigue_active:
                     output.df.to_parquet(os.path.join(save_dir, case_name + '.parquet'), compression="zstd")
         
     def read_failure_log(self):

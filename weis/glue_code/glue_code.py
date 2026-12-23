@@ -69,6 +69,46 @@ weis_dir = os.path.realpath(os.path.join(os.path.dirname(__file__),'../../'))
 MONO_POST_PARAMS = ["z_full", "outer_diameter_full", "t_full", "E_full", "G_full", "rho_full", "sigma_y_full",
                     *(f"section_{k}" for k in ("A", "Asx", "Asy", "Ixx", "Iyy", "J0", "rho", "E", "G"))]
 
+def _add_fatigue_post(group, modeling_options, options_key, name, ivc_name, n_full):
+    """Add a TowerFatiguePostFrame for the structure configured under options_key."""
+    opts = modeling_options[options_key]
+    group.add_subsystem(name, TowerFatiguePostFrame(
+        modeling_options={"TowerFatigue": opts},
+        n_full=n_full,
+        n_theta=opts.get("n_theta", 36),
+        sn_model=opts.get("sn_model", "bilinear"),
+    ))
+    ivc = om.IndepVarComp()
+    for key, default in FATIGUE_IVC_DEFAULTS.items():
+        ivc.add_output(key, val=float(opts.get(key, default)), units="m" if key == "sn_tref_full" else None)
+    ivc.add_output("design_life", val=float(opts.get("design_life_years", 25.0)) * 365.25 * 24.0 * 3600.0, units="s")
+    group.add_subsystem(ivc_name, ivc)
+
+def _connect_fatigue_post(group, name, ivc_name, geometry, load_channels):
+    for k in ("z_full", "outer_diameter_full", "t_full"):
+        group.connect(f"{geometry}.{k}", f"{name}.{k}")
+    for k in [*FATIGUE_IVC_DEFAULTS, "design_life"]:
+        group.connect(f"{ivc_name}.{k}", f"{name}.{k}")
+    for k in ("ts_dir", "case_names", "case_probability", "case_files"):
+        group.connect(f"aeroelastic_qblade.tower_fatigue_{k}", f"{name}.tower_fatigue_{k}")
+    group.connect(f"aeroelastic_qblade.{load_channels}", f"{name}.tower_fatigue_load_channels")
+
+FATIGUE_IVC_DEFAULTS = {
+    "section_fatigue_scf": 1.0, "fatigue_design_factor": 1.0,
+    "sn_k_full": 0.20, "sn_tref_full": 0.025,
+    "sn_log_a_full": 12.010, "sn_m_full": 3.0,
+    "sn_log_a1_full": 12.010, "sn_m1_full": 3.0,
+    "sn_log_a2_full": 15.350, "sn_m2_full": 5.0,
+    "sn_transition_cycles_full": 1.0e7,
+}
+
+def _support_bending_height(modeling_options, default):
+    """Buckling length: the whole mudline-to-tower-top cantilever on a monopile."""
+    flags = modeling_options["flags"]
+    if flags["tower"] and flags["monopile"]:
+        return "fixedse.monopile.monopile_tower_bending_height"
+    return default
+
 class WindPark(om.Group):
     # Openmdao group to run the analysis of the wind turbine
 
@@ -109,6 +149,12 @@ class WindPark(om.Group):
                     "branch. Enable QBlade (QBlade.flag=True) to use TowerFatigue, "
                     "or set TowerFatigue.flag=False."
                 )
+
+        if modeling_options.get("MonopileFatigue", {}).get("flag", False):
+            if not modeling_options.get("flags", {}).get("monopile", False):
+                raise ValueError("MonopileFatigue.flag=True requires a monopile in the turbine model.")
+            if not modeling_options.get("QBlade", {}).get("flag", False):
+                raise NotImplementedError("MonopileFatigue is currently implemented only for QBlade.")
 
         #self.linear_solver = lbgs = om.LinearBlockGS()
         #self.nonlinear_solver = nlbgs = om.NonlinearBlockGS()
@@ -955,7 +1001,7 @@ class WindPark(om.Group):
                     for k in tow_params:
                         self.connect(f'towerse.{k}', f'towerse_post.{k}')
                     self.connect("towerse.env.qdyn", "towerse_post.qdyn")
-                    self.connect("tower_grid.height", "towerse_post.bending_height")
+                    self.connect(_support_bending_height(modeling_options, "tower_grid.height"), "towerse_post.bending_height")
                     
                     self.connect("aeroelastic.tower_maxMy_Fz", "towerse_post.cylinder_Fz")
                     self.connect("aeroelastic.tower_maxMy_Fx", "towerse_post.cylinder_Vx")
@@ -969,7 +1015,7 @@ class WindPark(om.Group):
                     for k in mono_params:
                         self.connect(f'fixedse.{k}', f'fixedse_post.{k}')
                     self.connect("fixedse.env.qdyn", "fixedse_post.qdyn")
-                    self.connect("monopile.height", "fixedse_post.bending_height")
+                    self.connect(_support_bending_height(modeling_options, "monopile.height"), "fixedse_post.bending_height")
 
                     self.connect("aeroelastic.monopile_maxMy_Fz", "fixedse_post.cylinder_Fz")
                     self.connect("aeroelastic.monopile_maxMy_Fx", "fixedse_post.cylinder_Vx")
@@ -1064,12 +1110,12 @@ class WindPark(om.Group):
 
             # Force save_timeseries when TowerFatigue is active — TowerFatiguePostFrame
             # reads the .p files from disk, so they must be written by QBlade first.
-            if modeling_options.get("TowerFatigue", {}).get("flag", False):
+            if any(modeling_options.get(k, {}).get("flag", False) for k in ("TowerFatigue", "MonopileFatigue")):
                 if not modeling_options['General']['qblade_configuration'].get('save_timeseries', False):
                     print(
-                        "WARNING: TowerFatigue is active: forcing "
+                        "WARNING: tower or monopile fatigue is active: forcing "
                         "General.qblade_configuration.save_timeseries = True because "
-                        "tower fatigue requires saved time-series files."
+                        "fatigue requires saved time-series files."
                     )
                     modeling_options['General']['qblade_configuration']['save_timeseries'] = True
 
@@ -1102,28 +1148,7 @@ class WindPark(om.Group):
                 n_full = get_nfull(n_height, nref=n_refine)
                 self.add_subsystem('towerse_post',   CylinderPostFrame(modeling_options=modeling_options["WISDEM"]["TowerSE"], n_dlc=1, n_full = n_full))
                 if modeling_options.get("TowerFatigue", {}).get("flag", False):
-                    self.add_subsystem("tower_fatigue_post", TowerFatiguePostFrame(
-                        modeling_options=modeling_options,
-                        n_full=n_full,
-                        n_theta=modeling_options.get("TowerFatigue", {}).get("n_theta", 36),
-                        sn_model=modeling_options.get("TowerFatigue", {}).get("sn_model", "bilinear"),
-                    ))
-                    _tf = modeling_options["TowerFatigue"]
-                    _SYEAR = 365.25 * 24.0 * 3600.0
-                    fatigue_ivc = om.IndepVarComp()
-                    fatigue_ivc.add_output("section_fatigue_scf",       val=float(_tf.get("section_fatigue_scf", 1.0)))
-                    fatigue_ivc.add_output("fatigue_design_factor",     val=float(_tf.get("fatigue_design_factor", 1.0)))
-                    fatigue_ivc.add_output("sn_k_full",                 val=float(_tf.get("sn_k_full", 0.20)))
-                    fatigue_ivc.add_output("sn_tref_full",              val=float(_tf.get("sn_tref_full", 0.025)), units="m")
-                    fatigue_ivc.add_output("sn_log_a_full",             val=float(_tf.get("sn_log_a_full", 12.010)))
-                    fatigue_ivc.add_output("sn_m_full",                 val=float(_tf.get("sn_m_full", 3.0)))
-                    fatigue_ivc.add_output("sn_log_a1_full",            val=float(_tf.get("sn_log_a1_full", 12.010)))
-                    fatigue_ivc.add_output("sn_m1_full",                val=float(_tf.get("sn_m1_full", 3.0)))
-                    fatigue_ivc.add_output("sn_log_a2_full",            val=float(_tf.get("sn_log_a2_full", 15.350)))
-                    fatigue_ivc.add_output("sn_m2_full",                val=float(_tf.get("sn_m2_full", 5.0)))
-                    fatigue_ivc.add_output("sn_transition_cycles_full", val=float(_tf.get("sn_transition_cycles_full", 1.0e7)))
-                    fatigue_ivc.add_output("design_life",               val=float(_tf.get("design_life_years", 25.0)) * _SYEAR, units="s")
-                    self.add_subsystem("fatigue_ivc", fatigue_ivc)
+                    _add_fatigue_post(self, modeling_options, "TowerFatigue", "tower_fatigue_post", "fatigue_ivc", n_full)
 
             if modeling_options["flags"]["monopile"]:
                 n_height = modeling_options['WISDEM']['FixedBottomSE']["n_height"]
@@ -1131,6 +1156,8 @@ class WindPark(om.Group):
                 n_full = get_nfull(n_height, nref=n_refine)
                 
                 self.add_subsystem('fixedse_post',   CylinderPostFrame(modeling_options=modeling_options["WISDEM"]["FixedBottomSE"], n_dlc=1, n_full = n_full))
+                if modeling_options.get("MonopileFatigue", {}).get("flag", False):
+                    _add_fatigue_post(self, modeling_options, "MonopileFatigue", "monopile_fatigue_post", "monopile_fatigue_ivc", n_full)
                 
 
             if not modeling_options['QBlade']['from_qblade']:
@@ -1389,7 +1416,7 @@ class WindPark(om.Group):
                     for k in tow_params:
                         self.connect(f'towerse.{k}', f'towerse_post.{k}')
                     self.connect("towerse.env.qdyn", "towerse_post.qdyn")
-                    self.connect("tower_grid.height", "towerse_post.bending_height")
+                    self.connect(_support_bending_height(modeling_options, "tower_grid.height"), "towerse_post.bending_height")
                     
                     self.connect("aeroelastic_qblade.tower_maxMy_Fz", "towerse_post.cylinder_Fz")
                     self.connect("aeroelastic_qblade.tower_maxMy_Fx", "towerse_post.cylinder_Vx")
@@ -1398,33 +1425,14 @@ class WindPark(om.Group):
                     self.connect("aeroelastic_qblade.tower_maxMy_My", "towerse_post.cylinder_Myy")
                     self.connect("aeroelastic_qblade.tower_maxMy_Mz", "towerse_post.cylinder_Mzz")
                     if modeling_options.get("TowerFatigue", {}).get("flag", False):
-                        self.connect('towerse.z_full',              'tower_fatigue_post.z_full')
-                        self.connect('towerse.outer_diameter_full', 'tower_fatigue_post.outer_diameter_full')
-                        self.connect('towerse.t_full',              'tower_fatigue_post.t_full')
-                        for _k in [
-                            "section_fatigue_scf", "fatigue_design_factor",
-                            "sn_k_full", "sn_tref_full",
-                            "sn_log_a_full", "sn_m_full",
-                            "sn_log_a1_full", "sn_m1_full",
-                            "sn_log_a2_full", "sn_m2_full",
-                            "sn_transition_cycles_full", "design_life",
-                        ]:
-                            self.connect(f"fatigue_ivc.{_k}", f"tower_fatigue_post.{_k}")
-                        for _m in [
-                            "tower_fatigue_ts_dir",
-                            "tower_fatigue_case_names",
-                            "tower_fatigue_case_probability",
-                            "tower_fatigue_case_files",
-                            "tower_fatigue_load_channels",
-                        ]:
-                            self.connect(f"aeroelastic_qblade.{_m}", f"tower_fatigue_post.{_m}")
+                        _connect_fatigue_post(self, "tower_fatigue_post", "fatigue_ivc", "towerse", "tower_fatigue_load_channels")
 
                 if modeling_options["flags"]["monopile"]:
                     mono_params = MONO_POST_PARAMS
                     for k in mono_params:
                         self.connect(f'fixedse.{k}',    f'fixedse_post.{k}')
                     self.connect("fixedse.env.qdyn",    "fixedse_post.qdyn")
-                    self.connect("monopile.height",     "fixedse_post.bending_height")
+                    self.connect(_support_bending_height(modeling_options, "monopile.height"), "fixedse_post.bending_height")
 
                     self.connect("aeroelastic_qblade.monopile_maxMy_Fz", "fixedse_post.cylinder_Fz")
                     self.connect("aeroelastic_qblade.monopile_maxMy_Fx", "fixedse_post.cylinder_Vx")
@@ -1432,6 +1440,8 @@ class WindPark(om.Group):
                     self.connect("aeroelastic_qblade.monopile_maxMy_Mx", "fixedse_post.cylinder_Mxx")
                     self.connect("aeroelastic_qblade.monopile_maxMy_My", "fixedse_post.cylinder_Myy")
                     self.connect("aeroelastic_qblade.monopile_maxMy_Mz", "fixedse_post.cylinder_Mzz")
+                    if modeling_options.get("MonopileFatigue", {}).get("flag", False):
+                        _connect_fatigue_post(self, "monopile_fatigue_post", "monopile_fatigue_ivc", "fixedse", "monopile_fatigue_load_channels")
 
                 # Connections to turbine constraints
                 self.connect('aeroelastic_qblade.max_TipDxc',               'tcons_post.tip_deflection')

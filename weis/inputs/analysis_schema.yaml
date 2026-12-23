@@ -571,6 +571,17 @@ properties:
                                 default: 1.0
                                 minimum: 0.0
                                 description: Upper bound on tower_fatigue_post.constr_fatigue (normalized Miner's rule damage). Default is 1.0.
+                    monopile_fatigue:
+                        type: object
+                        description: Monopile fatigue constraint from QBlade time-series. Requires MonopileFatigue.flag=True in modeling options.
+                        default: {}
+                        properties:
+                            flag: *flag
+                            max:
+                                type: number
+                                default: 1.0
+                                minimum: 0.0
+                                description: Upper bound on monopile_fatigue_post.constr_fatigue.
                     mooring_fatigue:
                         type: object
                         description: Mooring chain tension-tension fatigue constraint using T-N curves and Miner's rule.

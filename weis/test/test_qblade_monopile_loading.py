@@ -48,8 +48,10 @@ class TestMonopileLoading(unittest.TestCase):
                     np.array([1e6+1e5*height]), 'N')[0][0]
                 event[f'{axis}_l Mom. SUB_member_{member-1} pos {position:.3f}'] = reader.scale_channels(
                     np.array([1e5+1e5*height]), 'Nm')[0][0]
+        # As in the model: monopile_z is relative to MSL, monopile_z_full starts at the pile base.
         inputs = {'water_depth': np.array([40.]),
-                  'monopile_z_full': np.array([-70., -40., -12.5, 15.])}
+                  'monopile_z': np.array([-70., -40., 15.]),
+                  'monopile_z_full': np.array([0., 30., 57.5, 85.])}
         outputs = {}
         component.get_monopile_loading(stats, {governing: [event]}, inputs, outputs)
         # Section centres: -55, -26.25, +1.25 m, hence exposed fractions 0,.25,.75.

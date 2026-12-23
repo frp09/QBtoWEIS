@@ -422,6 +422,19 @@ class PoseOptimizationWEIS(PoseOptimization):
                 
             wt_opt.model.add_constraint("towerse_post.constr_stress", upper=1.0)
 
+        # Monopile constraints: replace WISDEM's static-load checks with the
+        # simulated-load ones. The tower above is covered by towerse_post.
+        monopile_constr = self.opt["constraints"]["monopile"]
+        if self.modeling['flags']['monopile'] and (self.modeling['OpenFAST']['flag'] or self.modeling['QBlade']['flag']):
+            for check in ["stress", "global_buckling", "shell_buckling"]:
+                if not monopile_constr[check]["flag"]:
+                    continue
+                for comp in ["post", "post_monopile_tower"]:
+                    name = f"fixedse.{comp}.constr_{check}"
+                    wt_opt.model._responses.pop(name, None)
+                    wt_opt.model._static_responses.pop(name, None)
+                wt_opt.model.add_constraint(f"fixedse_post.constr_{check}", upper=1.0)
+
         # Damage constraints
         damage_constraints = self.opt['constraints']['damage']
         if damage_constraints['tower_base']['flag'] and (self.modeling['OpenFAST_Linear']['flag'] or self.modeling['OpenFAST']['flag']):
@@ -464,6 +477,18 @@ class PoseOptimizationWEIS(PoseOptimization):
                 upper=tower_fatigue_max,
             )
 
+
+        monopile_fatigue_constraint = damage_constraints.get("monopile_fatigue", {})
+        if monopile_fatigue_constraint.get("flag", False):
+            if not self.modeling.get("MonopileFatigue", {}).get("flag", False):
+                raise ValueError(
+                    "constraints.damage.monopile_fatigue.flag=True requires "
+                    "modeling_options['MonopileFatigue']['flag']=True."
+                )
+            wt_opt.model.add_constraint(
+                "monopile_fatigue_post.constr_fatigue",
+                upper=monopile_fatigue_constraint.get("max", 1.0),
+            )
 
         mooring_fatigue_constraint = damage_constraints.get("mooring_fatigue", {})
         if mooring_fatigue_constraint.get("flag", False):
