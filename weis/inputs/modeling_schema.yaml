@@ -623,7 +623,7 @@ properties:
                                 minItems: 1
                         turbine_status:
                             type: string
-                            description: Status of the turbine, it can be either operating, parked-idling, or parked-still. Each DLC come with its default turbine status specified by the standards.
+                            description: Status of the turbine, it can be either operating, parked-idling, or parked-still. Each DLC come with its default turbine status specified by the standards. For Custom DLCs in QBlade, parked-idling feathers the blades to 90 deg with the controller off and a free rotor, parked-still holds the rotor at 0 rpm.
                             default: operating
                             enum: ['operating','parked-idling','parked-still']
                         wave_period:

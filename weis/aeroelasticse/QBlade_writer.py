@@ -1275,8 +1275,10 @@ class InputWriter_QBlade(object):
         # Parked cases (e.g. DLC 6.x: initial pitch >= 89 deg and 0 rpm): hold the rotor at 0 rpm for the whole simulation
         # and keep the blades feathered with a QBlade event (PITCHTO), which overrides the controller's pitch command.
         # Without it the controller pitches the blades towards fine pitch (rotor at 0 rpm = below rated).
+        # Idling cases (no controller) keep their initial pitch and leave the rotor free to turn.
         event_file = ''
-        parked = (float(self.qb_vt['QSim']['INITIAL_PITCH']) >= 89.0 and float(self.qb_vt['QSim']['RPMPRESCRIBED']) == 0.0)
+        parked = (float(self.qb_vt['QSim']['INITIAL_PITCH']) >= 89.0 and float(self.qb_vt['QSim']['RPMPRESCRIBED']) == 0.0
+                  and not self.qb_vt['QSim'].get('IDLING', False))
         if parked:
             self.qb_vt['QSim']['PRESCRIBETYPE'] = 1
             event_file = self.QBLADE_namingOut + '_events.txt'

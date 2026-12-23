@@ -80,6 +80,7 @@ class TestIECWind(unittest.TestCase):
             modeling_options['DLC_driver']['metocean_conditions'],
             modeling_options['DLC_driver']
         )
+        parked_opt = copy.deepcopy(dlc_opt)  # generate() writes the expanded table back into the options
         dlc_generator.generate(dlc_opt['DLC'], dlc_opt)
 
         np.testing.assert_equal(dlc_generator.n_cases, 4)
@@ -89,6 +90,18 @@ class TestIECWind(unittest.TestCase):
         np.testing.assert_allclose([c.wave_heading for c in dlc_generator.cases], [0.0, 0.0, 30.0, 30.0])
         np.testing.assert_allclose([c.probability for c in dlc_generator.cases], [0.1, 0.1, 0.4, 0.4])
         np.testing.assert_allclose(sum(c.probability for c in dlc_generator.cases), 1.0)
+
+        # A second, parked Custom DLC: blades feathered and rotor at rest, probabilities kept
+        parked_opt.update({'turbine_status': 'parked-idling', 'n_seeds': 1})
+        dlc_generator.generate(parked_opt['DLC'], parked_opt)
+
+        operating, parked = dlc_generator.cases[:4], dlc_generator.cases[4:]
+        self.assertEqual([c.turbine_status for c in operating], ['operating'] * 4)
+        self.assertEqual([c.turbine_status for c in parked], ['parked-idling'] * 2)
+        self.assertEqual([c.label for c in parked], ['Custom'] * 2)
+        np.testing.assert_allclose([c.pitch_initial for c in parked], 90.0)
+        np.testing.assert_allclose([c.rot_speed_initial for c in parked], 0.0)
+        np.testing.assert_allclose([c.probability for c in parked], [0.2, 0.8])
 
     def test_generator(self):
 

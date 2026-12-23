@@ -2108,7 +2108,10 @@ class QBLADELoadCases(ExplicitComponent):
             case_df.insert(0,'case_name',case_name)
             text_table = case_df.to_string(index=False)
 
-            self.write_QBLADE_DLCGenerator(qb_vt, inputs, discrete_inputs,case_list,case_name)
+            # Custom DLC cases with turbine_status parked-idling are simulated with a free rotor and no controller
+            idling = [c.label == 'Custom' and c.turbine_status == 'parked-idling' for c in dlc_generator.cases]
+
+            self.write_QBLADE_DLCGenerator(qb_vt, inputs, discrete_inputs,case_list,case_name,idling)
 
             # Write the text table to a yaml, text file
             write_yaml(case_df.to_dict(),os.path.join(self.QBLADE_runDirectory,'case_matrix_combined.yaml'))
@@ -2483,7 +2486,7 @@ class QBLADELoadCases(ExplicitComponent):
 
             writer.execute()
 
-    def write_QBLADE_DLCGenerator(self, qb_vt, inputs, discrete_inputs,case_list,case_name):
+    def write_QBLADE_DLCGenerator(self, qb_vt, inputs, discrete_inputs,case_list,case_name,idling):
         modopt = self.options['modeling_options']
         writer = InputWriter_QBlade()
         
@@ -2511,6 +2514,13 @@ class QBLADELoadCases(ExplicitComponent):
             i_qb_vt['QSim']['INITIAL_PITCH']   = case_list[idx][('QSim', 'INITIAL_PITCH')]
             i_qb_vt['QSim']['INITIAL_YAW']     = case_list[idx][('QSim', 'INITIAL_YAW')]
             # i_qb_vt['QSim']['INITIAL_AZIMUTH'] = 0
+
+            # The writer edits these entries, so start every case from the original values
+            i_qb_vt['Turbine']             = dict(qb_vt['Turbine'])
+            i_qb_vt['QSim']['PRESCRIBETYPE'] = qb_vt['QSim']['PRESCRIBETYPE']
+            i_qb_vt['QSim']['IDLING']      = idling[idx]
+            if idling[idx]:
+                i_qb_vt['Turbine']['CONTROLLERTYPE'] = 0
 
             i_qb_vt['QBladeOcean']['SIGHEIGHT']    = case_list[idx][('QBladeOcean', 'SIGHEIGHT')]
             i_qb_vt['QBladeOcean']['PEAKPERIOD']   = case_list[idx][('QBladeOcean', 'PEAKPERIOD')]

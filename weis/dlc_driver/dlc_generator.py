@@ -1399,6 +1399,7 @@ class DLCGenerator(object):
         dlc_options['PSF'] = 1.
 
         # Custom DLCs require explicit lookup-table sea states and probabilities
+        dlc_options.setdefault('turbine_status', 'operating')
         for key in ['wind_speed', 'wave_height', 'wave_period', 'wave_heading', 'probabilities']:
             if len(dlc_options[key]) == 0:
                 raise Exception(f'Custom DLC requires {key} to be defined')
@@ -1412,6 +1413,13 @@ class DLCGenerator(object):
         # Keep the lookup-table columns coupled in the metocean group
         generic_case_inputs = []
         generic_case_inputs.append(['total_time','transient_time','wake_mod','wave_model'])
+
+        # Parked options: a Custom DLC can describe the time the turbine spends parked (turbine_status in the modeling options)
+        if dlc_options['turbine_status'] != 'operating':
+            dlc_options['wake_mod'] = 0
+            dlc_options['pitch_initial'] = 90.
+            dlc_options['rot_speed_initial'] = 0.
+            generic_case_inputs[0] += ['pitch_initial','rot_speed_initial']
         generic_case_inputs.append(['wind_speed','wave_height','wave_period','wave_heading',
                                     'wind_seed','wave_seed','probability'])
         generic_case_inputs.append(['yaw_misalign'])
