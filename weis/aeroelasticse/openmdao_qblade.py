@@ -964,7 +964,7 @@ class QBLADELoadCases(ExplicitComponent):
             if qb_vt['Blade']['RAYLEIGHDMP'] == 0:
                 logger.warning(f"Setting Blade RAYLEIGHDMP to equivalent to value to {qb_vt['Blade']['CRITDAMP']}% of critical damping")
             beta =  (qb_vt['Blade']['CRITDAMP']/100) / (np.pi * inputs['flap_freq'])
-            qb_vt['Blade']['RAYLEIGHDMP'] = float(beta)
+            qb_vt['Blade']['RAYLEIGHDMP'] = float(beta[0])
 
         qb_vt['Blade']['r_curved'], qb_vt['Blade']['LENFRACT'] = self.calc_fractional_curved_length(inputs['ref_axis_blade'])
 
@@ -1157,7 +1157,7 @@ class QBLADELoadCases(ExplicitComponent):
             if qb_vt['Tower']['RAYLEIGHDMP'] == 0:
                 logger.warning(f"Setting Tower RAYLEIGHDMP to equivalent to value to {qb_vt['Tower']['CRITDAMP']}% of critical damping")
             beta =  (qb_vt['Tower']['CRITDAMP']/100) / (np.pi * inputs['twr_freq'])
-            qb_vt['Tower']['RAYLEIGHDMP'] = float(beta)
+            qb_vt['Tower']['RAYLEIGHDMP'] = float(beta[0])
 
         qb_vt['Tower']['LENFRACT']  = sec_loc
         qb_vt['Tower']['MASSD']     = inputs['twr:rhoA']

@@ -587,16 +587,12 @@ properties:
     DLC_driver:
         type: object
         default: {}
-        required:
-          - DLCs
         properties:
             DLCs:
                 type: array
                 default: [{}]
                 items:
                     type: object
-                    required:
-                        - DLC
                     optional:
                         - ws_bin_size
                         - wind_speed

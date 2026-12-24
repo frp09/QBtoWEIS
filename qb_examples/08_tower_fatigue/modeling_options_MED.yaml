@@ -16,6 +16,7 @@ WISDEM:
         flag: True
         n_span: 101
         n_pitch_perf_surfaces: 20
+        max_pitch_perf_surfaces: 30.0
         n_tsr_perf_surfaces: 20
         spar_cap_ss: Spar_Cap_SS        
         spar_cap_ps: Spar_Cap_PS
@@ -36,6 +37,40 @@ WISDEM:
         flag: False
     FloatingSE:
         flag: True
+    LCOE:
+        flag: true
+        wake_loss_factor: 0.15
+        fixed_charge_rate: 0.056
+        bos_per_kW: 4053.0
+        opex_per_kW: 137.0
+        turbine_number: 40.0
+        labor_rate: 58.8
+        painting_rate: 30.0
+        blade_mass_cost_coeff: 15.674083690984547
+        hub_mass_cost_coeff: 3.9
+        pitch_system_mass_cost_coeff: 22.1
+        spinner_mass_cost_coeff: 11.1
+        lss_mass_cost_coeff: 11.9
+        bearing_mass_cost_coeff: 4.499999999999999
+        gearbox_mass_cost_coeff: 12.9
+        hss_mass_cost_coeff: 6.8
+        generator_mass_cost_coeff: 13.602512290385937
+        bedplate_mass_cost_coeff: 2.9
+        yaw_mass_cost_coeff: 8.3
+        converter_mass_cost_coeff: 18.8
+        transformer_mass_cost_coeff: 18.8
+        hvac_mass_cost_coeff: 124.0
+        cover_mass_cost_coeff: 5.7
+        elec_connec_machine_rating_cost_coeff: 41.85
+        platforms_mass_cost_coeff: 17.1
+        tower_mass_cost_coeff: 2.4838111408600816
+        controls_machine_rating_cost_coeff: 21.15
+        crane_cost: 12000.0
+        electricity_price: 0.04
+        reserve_margin_price: 120.0
+        capacity_credit: 0.0
+        benchmark_price: 0.071
+        gearbox_torque_cost: 50.0
 
 TowerFatigue:       #DNV-RP-C203 curve D in air
     flag: true
@@ -54,6 +89,20 @@ TowerFatigue:       #DNV-RP-C203 curve D in air
     sn_transition_cycles_full: 1.0e7  
 
         
+Environment:
+    air_density: 1.225
+    air_dyn_viscosity: 1.81e-05
+    weib_shape_parameter: 2.0
+    air_speed_sound: 340.0
+    shear_exp: 0.0
+    water_density: 1025.0
+    water_dyn_viscosity: 0.0013351
+    soil_shear_modulus: 140000000.0
+    soil_poisson: 0.4
+    water_depth: 200.0
+    significant_wave_height: 0.85
+    significant_wave_period: 5.55
+
 QBlade: 
     flag: True
     #freeze_loads: True

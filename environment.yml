@@ -13,7 +13,7 @@ dependencies:
   - moorpy==1.2.1
   - nlopt
   - numpydoc
-  - numpy
+  - numpy<2.4  # newer versions raise errors when one-element arrays are used as scalars
   - openfast==4.2.1
   - openfast-io==4.2.1
   - pyopenfast==4.2.1

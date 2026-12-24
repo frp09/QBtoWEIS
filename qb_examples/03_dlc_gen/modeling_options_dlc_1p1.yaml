@@ -85,6 +85,7 @@ Environment:
 QBlade: # Options for WEIS fidelity level, nonlinear time domain with QBlade
     flag: True
     simulation:
+        DLCGenerator: True
         Simulate: True
         ISOFFSHORE: 1
     Aero:

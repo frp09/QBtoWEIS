@@ -214,6 +214,9 @@ class WindPark(om.Group):
         tune_rosco_ivc.add_output('max_torque_rate',  val=0.0, units='N*m/s',     desc='Maximum generator torque rate')
 
         self.add_subsystem("tune_rosco_ivc",tune_rosco_ivc)
+        # WISDEM leaves this connection to WEIS, without it the rotor is sized without peak thrust shaving
+        if modeling_options["flags"]["blade"] and modeling_options["flags"]["control"]:
+            self.connect("tune_rosco_ivc.ps_percent", "rotorse.rp.powercurve.peak_thrust_shaving")
 
         # Analysis components
         self.add_subsystem("wisdem",   wisdemPark(modeling_options = modeling_options, opt_options = opt_options), promotes=["*"])

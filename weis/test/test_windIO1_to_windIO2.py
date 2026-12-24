@@ -1,0 +1,57 @@
+import unittest
+
+import numpy as np
+
+from weis.inputs.windIO1_to_windIO2 import convert_layer_widths, convert_mooring, convert_polars
+
+
+def make_turbine():
+    """Blade with a circular section of unit chord perimeter pi and a chord of 2 m"""
+    theta = np.linspace(0.0, 2.0 * np.pi, 401)
+    circle = {
+        "name": "circle",
+        "relative_thickness": 1.0,
+        "coordinates": {"x": (0.5 + 0.5 * np.cos(theta)).tolist(), "y": (0.5 * np.sin(theta)).tolist()},
+    }
+    thick = dict(circle, name="thick", relative_thickness=0.99)
+    grid = [0.0, 1.0]
+    layers = [
+        {"name": "start", "width": {"grid": grid, "values": [1.0, 0.5]}, "start_nd_arc": {"grid": grid, "values": [0.2, 0.2]}},
+        {"name": "end", "width": {"grid": grid, "values": [1.0, 0.5]}, "end_nd_arc": {"grid": grid, "values": [0.8, 0.8]}},
+        {"name": "fixed", "width": {"grid": grid, "values": [1.0, 0.5]}, "start_nd_arc": {"fixed": "TE"}},
+    ]
+    outer = {
+        "airfoil_position": {"grid": grid, "labels": ["circle", "thick"]},
+        "chord": {"grid": grid, "values": [2.0, 2.0]},
+    }
+    blade = {"outer_shape_bem": outer, "internal_structure_2d_fem": {"layers": layers}}
+    return {"airfoils": [circle, thick], "components": {"blade": blade}}
+
+
+class TestWindIOConversion(unittest.TestCase):
+    def test_layer_widths(self):
+        turbine = make_turbine()
+        convert_layer_widths(turbine)
+        start, end, fixed = turbine["components"]["blade"]["internal_structure_2d_fem"]["layers"]
+
+        width_nd = np.array([1.0, 0.5]) / (2.0 * np.pi)
+        np.testing.assert_allclose(start["end_nd_arc"]["values"], 0.2 + width_nd, rtol=1e-3)
+        np.testing.assert_allclose(end["start_nd_arc"]["values"], 0.8 - width_nd, rtol=1e-3)
+        self.assertNotIn("width", start)
+        self.assertIn("width", fixed)  # converted by windIO
+
+    def test_mooring_diameter(self):
+        lines = [{"type": "chain", "diameter": 0.1}, {"type": "chain_stud", "diameter": 0.1}, {"type": "custom", "diameter": 0.1}]
+        convert_mooring({"components": {"mooring": {"line_types": lines}}})
+        np.testing.assert_allclose([line["diameter"] for line in lines], [0.18, 0.189, 0.1])
+
+    def test_polars(self):
+        polars = [{"re_sets": [{"re": re, "id": i}]} for i, re in enumerate([3e6, 6e6, 3e6])]
+        turbine = {"airfoils": [{"name": "af", "polars": polars}]}
+        convert_polars(turbine)
+        self.assertEqual(len(turbine["airfoils"][0]["polars"]), 1)
+        self.assertEqual([re_set["id"] for re_set in turbine["airfoils"][0]["polars"][0]["re_sets"]], [0, 1])
+
+
+if __name__ == "__main__":
+    unittest.main()

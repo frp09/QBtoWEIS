@@ -48,7 +48,7 @@ dependencies = [
   "mat4py",
   "moorpy",
   "nlopt",
-  "numpy",
+  "numpy<2.4", # newer versions raise errors when one-element arrays are used as scalars
   "openpyxl",
   "openraft",
   "osqp",
