@@ -152,12 +152,12 @@ qblade_input_map = {
     'WindFile_type': ("QSim","WNDTYPE"),
     'wind_speed': ("QSim","MEANINF"), # double check this 
     'WindFile_name': ("QTurbSim","TurbSimInp"),
-    'WindHd': ("QSim","VERTANGLE"), # double check this
+    'WindHd': ("QSim","HORANGLE"),
 
     # TODO: Check if required in QBalde
     # 'WindFile_name': ("InflowWind","Filename_Uni"),
     # 'rotorD': ("InflowWind","RefLength"),
-    'wind_heading': ("QSim","VERTANGLE"),   # This should be opposite of yaw_misalign
+    'wind_heading': ("QSim","HORANGLE"),   # This should be opposite of yaw_misalign
     # 'hub_height': ("InflowWind","RefHt_Uni"),
     
     'rot_speed_initial': ("QSim","RPMPRESCRIBED"),
@@ -176,6 +176,7 @@ qblade_input_map = {
     'wave_model': ("HydroDyn","WAVETYPE"), # needs to do he same as WaveMod 
 
     'aero_mod': ("Turbine","DYNSTALLTYPE"),
+    'ua_mod': ("Turbine","DYNSTALLTYPE"),
     'wake_mod': ("Turbine","WAKETYPE"),
     'tau1_const': ("AeroDyn15","tau1_const"), # No QBlade
     
@@ -814,21 +815,24 @@ class DLCGenerator(object):
         case_inputs_qblade = {}
         for i_group, generic_case_group in enumerate(generic_case_inputs):
             for generic_input in generic_case_group:
-                if generic_input in ['probability', 'bin_ID']:  # only used in the post-processing
+                if generic_input in ['probability', 'bin_ID', 'TTFAdisp_initial']:  # only used in the post-processing or in OpenFAST
                     continue
 
                 if generic_input not in self.qblade_input_map.keys():
                     raise Exception(f'The input {generic_input} does not map to a QBlade input key in qblade_input_map')
 
                 qblade_input = self.qblade_input_map[generic_input]
+                vals = comb_options[generic_input]
+                if generic_input == 'wave_direction':  # wind and wave directions have the same sign in QBlade, but not in OpenFAST
+                    vals = -np.array(vals)
 
                 if type(qblade_input) == list:
                     # Apply to all list of openfast_inputs
                     for qb_input in qblade_input:
-                        case_inputs_qblade[qb_input] = {'vals': comb_options[generic_input], 'group': i_group}
+                        case_inputs_qblade[qb_input] = {'vals': vals, 'group': i_group}
 
                 else:
-                    case_inputs_qblade[qblade_input] = {'vals': comb_options[generic_input], 'group': i_group}
+                    case_inputs_qblade[qblade_input] = {'vals': vals, 'group': i_group}
 
         return case_inputs_qblade
 

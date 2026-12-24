@@ -2564,6 +2564,7 @@ class QBLADELoadCases(ExplicitComponent):
             i_qb_vt['QSim']['RPMPRESCRIBED']   = case_list[idx][('QSim', 'RPMPRESCRIBED')]
             i_qb_vt['QSim']['INITIAL_PITCH']   = case_list[idx][('QSim', 'INITIAL_PITCH')]
             i_qb_vt['QSim']['INITIAL_YAW']     = case_list[idx][('QSim', 'INITIAL_YAW')]
+            i_qb_vt['QSim']['HORANGLE']        = case_list[idx].get(('QSim', 'HORANGLE'), qb_vt['QSim']['HORANGLE'])
             # i_qb_vt['QSim']['INITIAL_AZIMUTH'] = 0
 
             # The writer edits these entries, so start every case from the original values

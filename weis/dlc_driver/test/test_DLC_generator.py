@@ -1,5 +1,5 @@
 import unittest
-from weis.dlc_driver.dlc_generator import DLCGenerator, get_dlc_label_for_aep
+from weis.dlc_driver.dlc_generator import DLCGenerator, get_dlc_label_for_aep, wrap_180
 import os
 import copy
 import weis.inputs as sch
@@ -101,6 +101,28 @@ class TestIECWind(unittest.TestCase):
         np.testing.assert_allclose([c.pitch_initial for c in parked], 90.0)
         np.testing.assert_allclose([c.rot_speed_initial for c in parked], 0.0)
         np.testing.assert_allclose([c.probability for c in parked], [0.2, 0.8])
+
+    def test_qblade_inputs_of_fatigue_and_parked_dlcs(self):
+        this_dir = os.path.dirname(os.path.realpath(__file__))
+        DLC_driver = sch.load_modeling_yaml(os.path.join(this_dir, "weis_inputs", "modeling_options_all_dlcs.yaml"))['DLC_driver']
+
+        def qblade_inputs(label):
+            dlc_generator = DLCGenerator(4., 25., 10., 'I', 'B', dlc_driver_options=DLC_driver, metocean=DLC_driver['metocean_conditions'])
+            dlc_opt = next(opt for opt in DLC_driver['DLCs'] if opt['DLC'] == label)
+            dlc_generator.generate(label, dict(dlc_opt))
+            return dlc_generator.qblade_case_inputs[0], dlc_generator.metocean
+
+        # The wind is turned with the nacelle, wind and wave directions have the same sign in QBlade
+        fatigue, metocean = qblade_inputs('1.2')
+        n_cases = len(np.unique(fatigue[('QSim', 'HORANGLE')]['vals']))
+        n_seeds = len(fatigue[('QSim', 'HORANGLE')]['vals']) // n_cases
+        wind, wave = [wrap_180(np.repeat(metocean[k][:n_cases], n_seeds)) for k in ('wind_direction_fatigue', 'wave_direction_fatigue')]
+        np.testing.assert_allclose(fatigue[('QSim', 'HORANGLE')]['vals'], wind)
+        np.testing.assert_allclose(fatigue[('QSim', 'INITIAL_YAW')]['vals'], wrap_180(-wind))
+        np.testing.assert_allclose(fatigue[('QBladeOcean', 'DIRMEAN')]['vals'], wave)
+
+        for label in ['6.1', '6.2', '6.3', '6.4']:
+            self.assertIn(('QSim', 'INITIAL_PITCH'), qblade_inputs(label)[0])
 
     def test_generator(self):
 
