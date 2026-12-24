@@ -96,6 +96,7 @@ class QBladeWrapper:
         self.la                 = None
         self.result_names       = ()  # same order as the returned time series
         self.case_names         = ()  # expected input case names, without .sim
+        self.keep_channels      = None  # channels to return as time series, None for all
 
     def init_crunch(self):
         if self.la is None:
@@ -309,6 +310,9 @@ class QBladeWrapper:
                                                                             return_damage=True,
                                                                             goodman_correction=self.goodman)
         
+        if self.keep_channels:  # copies, so the full data block is released
+            output_dict = {channel: np.array(values) for channel, values in output_dict.items() if channel in self.keep_channels}
+
         return case_name, sum_stats, extremes, dels, damage, output_dict        
 
     def qblade_version_check(self):

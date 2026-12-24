@@ -1155,7 +1155,7 @@ properties:
                 type: integer
                 default: 1
                 minimum: 1
-                description: Number of case-level worker processes for tower fatigue post-processing. The default value 1 runs serially. Values above 1 enable multiprocessing over active fatigue time-series cases and are capped internally by the number of active cases and available CPUs.
+                description: Number of case-level worker processes for tower fatigue post-processing. The default value 1 runs serially. Values above 1 enable multiprocessing over active fatigue time-series cases and are capped internally by the number of active cases and available CPUs. Scripts calling run_weis then need an if __name__ == "__main__" guard.
             sn_model:
                 type: string
                 default: bilinear
@@ -1238,7 +1238,7 @@ properties:
                 type: integer
                 default: 1
                 minimum: 1
-                description: Number of case-level worker processes for monopile fatigue post-processing. The default value 1 runs serially. Values above 1 enable multiprocessing over active fatigue time-series cases and are capped internally by the number of active cases and available CPUs.
+                description: Number of case-level worker processes for monopile fatigue post-processing. The default value 1 runs serially. Values above 1 enable multiprocessing over active fatigue time-series cases and are capped internally by the number of active cases and available CPUs. Scripts calling run_weis then need an if __name__ == "__main__" guard.
             sn_model:
                 type: string
                 default: bilinear

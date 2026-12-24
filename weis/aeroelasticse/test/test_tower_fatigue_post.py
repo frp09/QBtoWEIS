@@ -286,7 +286,7 @@ class TestTowerFatiguePost(unittest.TestCase):
             return case_request["case_index"], np.full((2, 2), value)
 
         class FakeExecutor:
-            def __init__(self, max_workers):
+            def __init__(self, max_workers, mp_context=None):
                 self.max_workers = max_workers
 
             def __enter__(self):

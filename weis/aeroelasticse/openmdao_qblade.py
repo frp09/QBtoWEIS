@@ -2262,6 +2262,13 @@ class QBLADELoadCases(ExplicitComponent):
             )
             self.magnitude_channels = magnitude_channels
 
+        # Holding every channel of every case can take more memory than a node has. Without
+        # floating or mooring measures, only the saved channels are used after the statistics.
+        if not self.options['modeling_options']['flags']['floating']:
+            saved_channels = self._qblade_timeseries_channels()
+            if saved_channels:
+                qblade.keep_channels = set(saved_channels) | {f'Pitch Angle BLD_{i}' for i in (1, 2, 3)}
+
         summary_stats, extreme_table, DELs, Damage, chan_time = qblade.run_qblade_cases()
         self._qblade_result_names = tuple(qblade.result_names)
         if len(self._qblade_result_names) != len(chan_time):
@@ -3830,12 +3837,8 @@ class QBLADELoadCases(ExplicitComponent):
 
     # ------------------------------------------------------------------
 
-    def save_timeseries(self,chan_time, dlc_generator, failed_sim_ids):
-
-        # Make iteration directory
-        save_dir = os.path.join(self.QBLADE_runDirectory,'iteration_'+str(self.qb_inumber),'timeseries')
-        os.makedirs(save_dir, exist_ok=True)
-
+    def _qblade_timeseries_channels(self):
+        """Channels kept in the saved time series; empty when no output filter is set."""
         channels_no_unit = []
         # load filter file
         qbtoweis_filter = os.path.join(os.path.dirname(self.options['opt_options']['fname_input_analysis']), self.options['modeling_options']['General']['qblade_configuration']['qbtoweis_output_filter'])
@@ -3870,6 +3873,16 @@ class QBLADELoadCases(ExplicitComponent):
             for _ch in required:
                 if _ch not in channels_no_unit:
                     channels_no_unit.append(_ch)
+
+        return channels_no_unit
+
+    def save_timeseries(self,chan_time, dlc_generator, failed_sim_ids):
+
+        # Make iteration directory
+        save_dir = os.path.join(self.QBLADE_runDirectory,'iteration_'+str(self.qb_inumber),'timeseries')
+        os.makedirs(save_dir, exist_ok=True)
+
+        channels_no_unit = self._qblade_timeseries_channels()
 
         if self.qb_vt['QSim']['DLCGenerator']:
             n_cases = dlc_generator.n_cases

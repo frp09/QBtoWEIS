@@ -14,6 +14,7 @@ cutoff, or infer a Weibull distribution.
 
 import concurrent.futures
 import logging
+import multiprocessing
 import os
 from pathlib import Path
 from time import perf_counter
@@ -842,7 +843,14 @@ def _run_tower_fatigue_case_workers(
             result_by_case[case_index] = damage_theta_case
         return result_by_case, effective_workers
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers) as executor:
+    # Do not fork the main process: after a QBlade run it can hold tens of GB, and forked
+    # workers can run the node out of memory. Scripts need an ``if __name__ == "__main__":`` guard.
+    mp_context = None  # platform default (spawn on Windows)
+    if "forkserver" in multiprocessing.get_all_start_methods():
+        mp_context = multiprocessing.get_context("forkserver")
+        mp_context.set_forkserver_preload([__name__])
+
+    with concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers, mp_context=mp_context) as executor:
         futures = [
             executor.submit(_process_tower_fatigue_case, case_request, shared_payload)
             for case_request in active_case_requests
