@@ -309,8 +309,10 @@ class WindPark(om.Group):
 
                 self.connect("drivetrain.gear_ratio",              "sse_tune.tune_rosco.gear_ratio")
                 self.connect("blade.high_level_blade_props.Rtip", "sse_tune.tune_rosco.R")
-                #self.connect("rotorse.I_all_blades",            "sse_tune.tune_rosco.rotor_inertia", src_indices=[0])
-                self.connect("drivese.rna_I_TT",                "sse_tune.tune_rosco.rotor_inertia", src_indices=[0])
+                if modeling_options["flags"]["drivetrain"]:
+                    self.connect("drivese.rna_I_TT",                "sse_tune.tune_rosco.rotor_inertia", src_indices=[0])
+                else:  # user_elastic drivetrain, rna_I_TT is not computed
+                    self.connect("rotorse.I_all_blades",            "sse_tune.tune_rosco.rotor_inertia", src_indices=[0])
                 self.connect("rotorse.rs.frame.flap_mode_freqs","sse_tune.tune_rosco.flap_freq", src_indices=[0])
                 self.connect("rotorse.rs.frame.edge_mode_freqs","sse_tune.tune_rosco.edge_freq", src_indices=[0])
                 self.connect("rotorse.rp.powercurve.rated_efficiency", "sse_tune.tune_rosco.generator_efficiency")
