@@ -5,35 +5,36 @@ channels:
 dependencies:
   - bs4
   - dash
+  - dash-bootstrap-components
+  - dash-mantine-components
   - dill
   - jsonmerge
   - mat4py
+  - moorpy==1.2.1
   - nlopt
   - numpydoc
   - numpy
-  - openfast>=4.1.0
-  - openfast-io>=4.1.0
-  - pyopenfast>=4.1.0
-  # - openraft>=2.0.2
-  - osqp  
-  - pcrunch>=2.1.5
+  - openfast==4.2.1
+  - openfast-io==4.2.1
+  - pyopenfast==4.2.1
+  - openraft==2.0.4
+  - openmdao==3.45.1  # 3.46 rejects WISDEM 4.3 connections
+  - osqp
+  - pcrunch==2.1.5
   - pip
-  - pyhams==1.3.0
+  - pyhams>=1.3
+  - pyvista
   #- pyoptsparse
-  - rosco>=2.10.1
+  - rosco==2.10.5
   - trimesh
-  - wisdem>=4.0.4
+  - windio==2.1.1
+  - wisdem==4.3.0  # keep in step with the WEIS glue code
   - pip:
     - control
-    - dash-bootstrap-components
-    - dash-mantine-components
     - dash-vtk
-    - pyvista
     - dearpygui
-    - orbit-nrel
     - smt
-    - windIO>=2.0.1
-    - git+https://github.com/NLRWindSystems/RAFT.git@dev
+    # - git+https://github.com/NLRWindSystems/RAFT.git@dev
 # Needs to be done outside of environment file:
 #  - m2w64-toolchain # [win]
 #  - libpython # [win]
