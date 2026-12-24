@@ -49,7 +49,7 @@ constraints:
 
   floating:
     survival_heel:
-      upper_bound: 0.17453292519943295 # 10 deg
+      upper_bound: 10.0 # 10 deg
     pitch_period:
       flag: True
       upper_bound: 33. # upper bounds are crucial for appropriate constraint definition (default is otherwise set to 1)

@@ -10,6 +10,8 @@ assembly:
     hub_height: 90.0
     rotor_diameter: 126.0
     rated_power: 5000000.0
+    cut_in_wind_speed: 3.0
+    cut_out_wind_speed: 25.0
 components:
     blade:
         reference_axis:
@@ -768,8 +770,8 @@ components:
            -  name: fairlead_leg1
               joint1: fairlead1
               joint2: fairlead_attach
-              Ca: &Ca_fair 1.0
-              Cd: &Cd_fair 1.0
+              Ca: 1.0
+              Cd: 1.0
               outer_shape: &id003
                   shape: circular
                   outer_diameter:
@@ -785,15 +787,15 @@ components:
            -  name: fairlead_leg2
               joint1: fairlead2
               joint2: fairlead_attach
-              Ca: *Ca_fair
-              Cd: *Cd_fair
+              Ca: 1.0
+              Cd: 1.0
               outer_shape: *id003
               structure: *id004
            -  name: fairlead_leg3
               joint1: fairlead3
               joint2: fairlead_attach
-              Ca: *Ca_fair
-              Cd: *Cd_fair
+              Ca: 1.0
+              Cd: 1.0
               outer_shape: *id003
               structure: *id004
     mooring:
@@ -1157,17 +1159,12 @@ materials:
       G: 1520000.0
       unit_cost: 9.0
 control:
-    supervisory:
-        Vin: 3.0
-        Vout: 25.0
-        maxTS: 80.0
-    pitch:
-        ps_percent: 0.9
-        max_pitch: 89.95437383553924
-        max_pitch_rate: 9.998113525032865
-        min_pitch: 0.0
-    torque:
-        tsr: 7.01754386
-        max_torque_rate: 1500000.0
-        VS_minspd: 6.899939740828794
-        VS_maxspd: 19.098593171027442
+    min_pitch_limit: 0.0
+    max_pitch_limit: 89.95437383553924
+    max_pitch_rate: 9.998113525032865
+    min_rotor_speed: 6.899939740828794
+    max_rotor_speed: 19.098593171027442
+    optimal_tsr: 7.01754386
+    max_torque_rate: 1500000.0
+    max_allowable_blade_tip_speed: 80.0
+    peak_thrust_shaving: 0.9

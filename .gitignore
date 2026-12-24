@@ -127,3 +127,6 @@ steady_state/
 
 # OpenMDAO
 reports/
+
+# Local handoff notes
+HANDOFF_*.md
