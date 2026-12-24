@@ -15,6 +15,18 @@ from weis.control.tune_rosco import update_rosco_options
 
 logger = logging.getLogger("wisdem/weis")
 
+# Entries of a custom mooring line type in the geometry yaml and the WISDEM variables with their values
+custom_line_properties = {
+    'mass_density': 'line_mass_density',
+    'stiffness': 'line_stiffness',
+    'breaking_load': 'line_breaking_load',
+    'cost': 'line_cost_rate',
+    'transverse_added_mass': 'line_transverse_added_mass',
+    'tangential_added_mass': 'line_tangential_added_mass',
+    'transverse_drag': 'line_transverse_drag',
+    'tangential_drag': 'line_tangential_drag',
+}
+
 def update_options(options,override):
     for key, value in override.items():
         if isinstance(value, dict) and key in options:
@@ -68,6 +80,15 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
         if self.modeling_options["flags"]["blade"] or self.modeling_options["user_elastic"]["blade"]:
             if any(len(polar["re_sets"]) > 1 for af in self.wt_init["airfoils"] for polar in af["polars"]):
                 self.modeling_options["WISDEM"]["RotorSE"]["AFTabMod"] = 2
+
+        # WISDEM uses the properties of a studless chain for all other line types
+        if self.modeling_options["flags"]["mooring"]:
+            for line_type in self.wt_init["components"]["mooring"]["line_types"]:
+                if line_type["type"].lower() not in ["chain", "chain_stud", "custom"]:
+                    raise ValueError(
+                        f"Mooring line type {line_type['type']} of {line_type['name']} is not supported. "
+                        "Please use type custom and provide the properties of the line."
+                    )
 
     def set_opt_flags(self):
         # WISDEM numbers the joint design variables over the active entries only, but creates one for every entry.
@@ -420,6 +441,15 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
         # Call the WISDEM version first
         super(WindTurbineOntologyPythonWEIS, self).update_ontology(wt_opt)
 
+        # The properties of custom lines scale with the diameter, WISDEM only updates the diameter
+        if self.modeling_options['flags']['mooring']:
+            mooring = self.wt_init['components']['mooring']
+            for i, line in enumerate(mooring['lines']):
+                line_type = next(lt for lt in mooring['line_types'] if lt['name'] == line['line_type'])
+                if line_type['type'].lower() == 'custom':
+                    for name, var in custom_line_properties.items():
+                        line_type[name] = float(wt_opt[f'mooring.{var}'][i])
+
         '''
         # Likely outdated
         if self.modeling_options['flags']['control']:
@@ -469,5 +499,10 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
         if 'Level4' in modopts_no_defaults:
             self.modeling_options['QBlade'] = copy.deepcopy(self.modeling_options['Level4'])
             logger.warning('Level4 is no longer a WEIS modeling option.  Please use QBlade instead.  Level4 will be depreciated in a future release.')
+
+        for old, new in [('potential_model_override', 'bem_method'), ('potential_bem_members', 'bem_members')]:
+            if old in modopts_no_defaults.get('RAFT', {}):
+                self.modeling_options['General']['potential_flow_modeling'][new] = modopts_no_defaults['RAFT'][old]
+                logger.warning(f'RAFT: {old} is no longer a WEIS modeling option.  Please use General: potential_flow_modeling: {new} instead.')
 
 

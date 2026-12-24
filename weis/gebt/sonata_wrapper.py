@@ -9,6 +9,7 @@ import pickle
 import yaml
 from weis.aeroelasticse.openmdao_qblade import QBLADELoadCases
 from windIO.yaml import write_yaml
+from openmdao.utils.mpi import MPI
 
 weis_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
@@ -104,6 +105,11 @@ class SONATA_WEIS(ExplicitComponent):
 
         job_name= 'WEIS'
 
+        # Same name as in openmdao_qblade.py, where the blade file is read
+        run_name = str(modeling_options['General']['qblade_configuration']['QB_run_mod'])
+        if MPI:
+            run_name += '_%000d'%int(MPI.COMM_WORLD.Get_rank())
+
         # Mimic windIO yaml dict which is used as a Sonata input with WEIS data
         wt_init = self.options["wt_init"]
         structure = wt_init['components']['blade']['structure']
@@ -129,8 +135,7 @@ class SONATA_WEIS(ExplicitComponent):
         ]
 
         sonata_blade_dict = {
-            "name": 
-                str(modeling_options['General']['qblade_configuration']['QB_run_mod']),
+            "name": run_name,
             "windIO_version": wt_init["windIO_version"],
             "components": {
                 "blade": {
@@ -238,7 +243,7 @@ class SONATA_WEIS(ExplicitComponent):
             os.makedirs(os.path.join(weis_dir,'sonata_temp'))
 
         run_dir = os.path.join(weis_dir,'sonata_temp')
-        job_str = modeling_options['General']['qblade_configuration']['QB_run_mod']
+        job_str = run_name
         
         beam_struct_eval(sonata_blade_dict['name'], flags_dict, Loads_dict, radial_stations, job, run_dir, job_str, mu)
         

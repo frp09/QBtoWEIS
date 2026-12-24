@@ -1,9 +1,12 @@
 import os
+import logging
 import jsonmerge
 import wisdem.inputs
 import wisdem.inputs.validation as wisval
 import rosco.toolbox.inputs
 from openfast_io.FileTools import remove_numpy
+
+logger = logging.getLogger("wisdem/weis")
 
 froot_wisdem           = os.path.dirname(wisdem.inputs.__file__)
 fschema_model_wisdem   = os.path.join(froot_wisdem, 'modeling_schema.yaml')
@@ -93,14 +96,41 @@ def get_analysis_schema():
     merged_schema = jsonmerge.merge(wisdem_schema, weis_schema)
     return merged_schema
 
+def check_angle_units(instance):
+    """Warn if an active angle limit looks like a value in radians, the unit of these limits in WEIS 1.x"""
+    dv = instance['design_variables']
+    twist = dv['blade']['aero_shape']['twist']
+    stall = instance['constraints']['blade']['stall']
+    limits = [('twist', twist, ['max_decrease', 'max_increase', 'cap_twist_root'], 0.35),
+              ('stall margin', stall, ['margin'], 0.35),
+              ('cone', dv['hub']['cone'], ['lower_bound', 'upper_bound'], 0.35),
+              ('uptilt', dv['drivetrain']['uptilt'], ['lower_bound', 'upper_bound'], 0.35)]
+    for theta in dv['floating']['joints']['theta_coordinate']:
+        limits.append(('theta_coordinate', theta, ['lower_bound', 'upper_bound'], 6.3))
+
+    for name, entry, keys, max_rad in limits:
+        if entry['flag'] and any(0.0 < abs(entry[key]) < max_rad for key in keys):
+            logger.warning(f'WARNING: The limits of {name} in the analysis options are very small. The unit is deg since WEIS 2.0, it was rad before.')
+
 def load_analysis_yaml(finput):
     merged_schema = get_analysis_schema()
-    return wisval._validate(finput, merged_schema, defaults=True, restrictive=True)
+    if not isinstance(finput, dict):
+        finput = wisval.load_yaml(finput)
+    # The defaults of the schema are only applied to a list of user-defined merit figures
+    if isinstance(finput.get('merit_figure_user'), dict):
+        finput['merit_figure_user'] = [finput['merit_figure_user']]
+    # A user-defined merit figure replaces the standard one
+    if any(merit_figure.get('name', '') != '' for merit_figure in finput.get('merit_figure_user', [])):
+        finput['merit_figure'] = 'none'
+    instance = wisval._validate(finput, merged_schema, defaults=True, restrictive=True)
+    check_angle_units(instance)
+    return instance
 
 def write_analysis_yaml(instance, foutput):
     merged_schema = get_analysis_schema()
     ## Temporary fix to handle the fact that merit_figure is a list in the schema but a scalar in the instance. This should be resolved by updating the schema to allow for both cases.
-    instance['merit_figure'] = instance['merit_figure'][0]
+    if isinstance(instance['merit_figure'], list):
+        instance['merit_figure'] = instance['merit_figure'][0]
     wisval._validate(instance, merged_schema, restrictive=True, removal=True, defaults=False, rank_0=True)
 
     # Ensure the output filename does not end with .yaml or .yml

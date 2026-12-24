@@ -19,7 +19,7 @@ design_variables:
         line_length:
             flag: true
             lower_bound: 800.0
-            upper_bound: 860.0
+            upper_bound: 900.0
 merit_figure: structural_mass
 constraints:
     floating:

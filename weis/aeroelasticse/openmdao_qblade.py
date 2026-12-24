@@ -1820,9 +1820,10 @@ class QBLADELoadCases(ExplicitComponent):
                 moorint_hydro_cp = np.ones(len(inputs["line_transverse_added_mass"]))
                 # these two don't really exist in QBlade for Mooring Lines
                 
-                # Use nominal studless-chain diameter for E and I, volume diameter for hydrodynamics.
+                # Use nominal chain diameter for E and I, volume diameter for hydrodynamics.
                 moo_diameter = inputs['line_diameter'].copy()
                 moo_diameter[np.asarray(mooropt['line_material']) == 'chain'] /= 1.8
+                moo_diameter[np.asarray(mooropt['line_material']) == 'chain_stud'] /= 1.89
                 moo_area = np.pi * (moo_diameter / 2)**2
                 moo_e = inputs["line_stiffness"] / moo_area
                 moo_iy = np.pi * moo_diameter**4 / 64
@@ -2272,7 +2273,7 @@ class QBLADELoadCases(ExplicitComponent):
             for s in ['Ax','Sh']:
                 sstr = 'axial' if s=='Ax' else 'shear'
                 for ik, k in enumerate(['For','Mom']):
-                    for ix, x in enumerate(['Z','XY']):
+                    for ix, x in enumerate(['XY','Z']):
                         idx = 3*ik+2*ix
                         tower_fatigue_ii = tower_fatigue_base.copy()
                         tower_fatigue_ii.load2stress = inputs[f'tower_{sstr}_load2stress'][0,idx]
@@ -2284,12 +2285,12 @@ class QBLADELoadCases(ExplicitComponent):
             if modopt['flags']['monopile']:
                 monopile_fatigue_base = FatigueParams(load2stress=1.0,
                                                       slope=inputs['monopile_wohlerexp'][0],
-                                                      ultimate_stress=inputs['monopile_ultstress'][0],
-                                                      S_intercept=inputs['monopile_wohlerA'][0])
+                                                      ultimate_stress=1e-3*inputs['monopile_ultstress'][0],
+                                                      S_intercept=1e-3*inputs['monopile_wohlerA'][0])
                 for s in ['Ax','Sh']:
                     sstr = 'axial' if s=='Ax' else 'shear'
                     for ik, k in enumerate(['For','Mom']):
-                        for ix, x in enumerate(['Z','XY']):
+                        for ix, x in enumerate(['XY','Z']):
                             idx = 3*ik+2*ix
                             monopile_fatigue_ii = monopile_fatigue_base.copy()
                             monopile_fatigue_ii.load2stress = inputs[f'monopile_{sstr}_load2stress'][0,idx]

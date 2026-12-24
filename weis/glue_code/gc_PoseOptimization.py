@@ -158,7 +158,7 @@ class PoseOptimizationWEIS(PoseOptimization):
         if control_opt['servo']['ipc_control']['Ki']['flag']:
             wt_opt.model.add_design_var('tune_rosco_ivc.IPC_Ki1p', lower=control_opt['servo']['ipc_control']['Ki']['min'],
                                                             upper=control_opt['servo']['ipc_control']['Ki']['max'],
-                                                            ref=control_opt['servo']['ipc_control']['Kp']['ref'])
+                                                            ref=control_opt['servo']['ipc_control']['Ki']['ref'])
         if control_opt['servo']['pitch_control']['stability_margin']['flag']:
             wt_opt.model.add_design_var('tune_rosco_ivc.stability_margin', lower=control_opt['servo']['pitch_control']['stability_margin']['min'],
                                                             upper=control_opt['servo']['pitch_control']['stability_margin']['max'])
@@ -254,7 +254,7 @@ class PoseOptimizationWEIS(PoseOptimization):
             else:
                 print('WARNING: the tip deflection is set to be constrained, but spar caps thickness is not an active design variable. The constraint is not enforced.')
 
-        if any(layer['layer_name'] in ['spar_cap_ps'] for layer in blade_opt['structure']):
+        if blade_constr["strains_spar_cap_ss"]["flag"]:
             # Remove generic WISDEM one
             name = 'rotorse.rs.constr.constr_max_strainU_spar'
             if name in wt_opt.model._responses:
@@ -436,9 +436,9 @@ class PoseOptimizationWEIS(PoseOptimization):
 
         # Damage constraints
         damage_constraints = self.opt['constraints']['damage']
-        if damage_constraints['tower_base']['flag'] and (self.modeling['OpenFAST_Linear']['flag'] or self.modeling['OpenFAST']['flag']):
-            if self.modeling['OpenFAST']['flag'] != True:
-                raise Exception('Please turn on the call to OpenFAST if you are trying to optimize with tower_base damage constraint.')
+        if damage_constraints['tower_base']['flag'] and (self.modeling['OpenFAST_Linear']['flag'] or self.modeling['OpenFAST']['flag'] or self.modeling['QBlade']['flag']):
+            if self.modeling['OpenFAST']['flag'] != True and self.modeling['QBlade']['flag'] != True:
+                raise Exception('Please turn on the call to OpenFAST or QBlade if you are trying to optimize with tower_base damage constraint.')
 
             tower_base_damage_max = damage_constraints['tower_base']['max']
             if damage_constraints['tower_base']['log']:
@@ -519,7 +519,7 @@ class PoseOptimizationWEIS(PoseOptimization):
             blade_constr = self.opt["constraints"]["blade"]
             wt_opt["rlds_post.constr.max_strainU_spar"] = blade_constr["strains_spar_cap_ss"]["max"]
             wt_opt["rlds_post.constr.max_strainL_spar"] = blade_constr["strains_spar_cap_ps"]["max"]
-            wt_opt["stall_check_of.stall_margin"] = blade_constr["stall"]["margin"] * 180.0 / np.pi
+            wt_opt["stall_check_of.stall_margin"] = blade_constr["stall"]["margin"]
             wt_opt["tcons_post.max_allowable_td_ratio"] = blade_constr["tip_deflection"]["margin"]
 
         return wt_opt

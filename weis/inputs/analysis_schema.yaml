@@ -572,7 +572,7 @@ properties:
                     mooring_length_min:
                         type: object
                         default: {}
-                        description: Require each unstretched mooring line length to be at least the 3D distance between its endpoint nodes.
+                        description: Require each unstretched mooring line length to be at least 1.1 times the 3D distance between its endpoint nodes.
                         properties:
                             flag: *flag
                     Max_Offset:
