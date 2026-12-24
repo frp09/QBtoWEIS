@@ -61,6 +61,14 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
         self.set_weis_data()
         self.set_opt_flags()
 
+    def set_openmdao_vectors(self):
+        super().set_openmdao_vectors()
+
+        # WISDEM only looks at the number of polar configurations, the Reynolds numbers are now within a configuration
+        if self.modeling_options["flags"]["blade"] or self.modeling_options["user_elastic"]["blade"]:
+            if any(len(polar["re_sets"]) > 1 for af in self.wt_init["airfoils"] for polar in af["polars"]):
+                self.modeling_options["WISDEM"]["RotorSE"]["AFTabMod"] = 2
+
     def set_opt_flags(self):
         # WISDEM numbers the joint design variables over the active entries only, but creates one for every entry.
         # Keep only the active ones, so that the bounds are applied to the right joints

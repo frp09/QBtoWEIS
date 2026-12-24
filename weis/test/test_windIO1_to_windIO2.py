@@ -1,7 +1,11 @@
 import unittest
+from unittest import mock
 
 import numpy as np
 
+from wisdem.glue_code.gc_LoadInputs import WindTurbineOntologyPython
+
+from weis.glue_code.gc_LoadInputs import WindTurbineOntologyPythonWEIS
 from weis.inputs.windIO1_to_windIO2 import convert_layer_widths, convert_mooring, convert_polars
 
 
@@ -51,6 +55,20 @@ class TestWindIOConversion(unittest.TestCase):
         convert_polars(turbine)
         self.assertEqual(len(turbine["airfoils"][0]["polars"]), 1)
         self.assertEqual([re_set["id"] for re_set in turbine["airfoils"][0]["polars"][0]["re_sets"]], [0, 1])
+
+    def test_reynolds_interpolation(self):
+        """The aero tables are interpolated on Re when an airfoil has several Reynolds numbers"""
+        for n_re, expected in [(1, 1), (2, 2)]:
+            wt = object.__new__(WindTurbineOntologyPythonWEIS)
+            wt.wt_init = {"airfoils": [{"name": "af", "polars": [{"re_sets": [{"re": 3e6 * (i + 1)} for i in range(n_re)]}]}]}
+            wt.modeling_options = {
+                "flags": {"blade": True},
+                "user_elastic": {"blade": False},
+                "WISDEM": {"RotorSE": {"AFTabMod": 1}},
+            }
+            with mock.patch.object(WindTurbineOntologyPython, "set_openmdao_vectors"):
+                wt.set_openmdao_vectors()
+            self.assertEqual(wt.modeling_options["WISDEM"]["RotorSE"]["AFTabMod"], expected)
 
 
 if __name__ == "__main__":
