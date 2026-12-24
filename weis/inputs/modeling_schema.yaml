@@ -1306,6 +1306,15 @@ properties:
                 type: string
                 description: yaml file to tune the ROSCO controller, only used for control-only optimizations using an OpenFAST model.  Absolute path or relative to modeling input.
                 default: none
+            min_pitch:
+                type: number
+                description: Minimum pitch angle. The default of ROSCO 2.10 is the pitch angle of the maximum power coefficient
+                unit: rad
+                default: 0.0
+            ss_pcgain:
+                type: number
+                description: Pitch controller setpoint smoother gain bias percentage. The default of ROSCO 2.10 is 0.05
+                default: 0.001
             U_ps:
                 type: array
                 description: List of wind speeds to schedule the minimum pitch saturation. If defined, the schedule U_ps, ps_angles_pc overwrites the minimum pitch saturation of PS_Mode

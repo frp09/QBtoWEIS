@@ -647,7 +647,9 @@ class ROSCO_Turbine(ExplicitComponent):
 
 def update_rosco_options(modeling_options):
     inps = load_rosco_yaml(modeling_options['ROSCO']['tuning_yaml'])  # tuning yaml validated in here
-    modeling_options['ROSCO'].update(inps['controller_params'])
+    # Only the entries of the tuning yaml, the defaults are those of the modeling schema
+    written = load_yaml(modeling_options['ROSCO']['tuning_yaml'])['controller_params']
+    modeling_options['ROSCO'].update({option: inps['controller_params'][option] for option in written})
 
     # Apply changes in modeling options, should have already been validated
     modopts_no_defaults = load_yaml(modeling_options['fname_input_modeling'])  

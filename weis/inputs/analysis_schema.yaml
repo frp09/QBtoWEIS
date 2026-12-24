@@ -641,3 +641,19 @@ properties:
         type: string
         description: Objective function / merit figure for optimization
         default: LCOE
+
+    driver:
+        type: object
+        default: {}
+        properties:
+            optimization:
+                type: object
+                default: {}
+                properties:
+                    restart_optimization:
+                        type: boolean
+                        description: Restart the optimization from the last sql file in the output folder, same as restart_optimization in the QBlade configuration of the modeling options
+                        default: False
+                    restart_file:
+                        type: string
+                        description: Absolute path of the sql file to restart from, instead of the last one in the output folder
