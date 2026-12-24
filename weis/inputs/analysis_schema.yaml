@@ -324,6 +324,39 @@ properties:
                                             type: number
                                             unit: deg
                                             description: Upper bound on joint azimuth angle
+                    members:
+                        type: object
+                        default: {}
+                        properties:
+                            groups:
+                                type: array
+                                default: []
+                                items:
+                                    type: object
+                                    properties:
+                                        side_length_a:
+                                            type: object
+                                            description: Side length a optimization of rectangular member group
+                                            properties:
+                                                lower_bound: &sbound
+                                                    type: number
+                                                    minimum: 0.1
+                                                    maximum: 100.0
+                                                    default: 5.0
+                                                    unit: m
+                                                    description: Design variable bound
+                                                upper_bound: *sbound
+                                                constant: &sconstant
+                                                    type: boolean
+                                                    description: Should the side length be constant along the member
+                                                    default: False
+                                        side_length_b:
+                                            type: object
+                                            description: Side length b optimization of rectangular member group
+                                            properties:
+                                                lower_bound: *sbound
+                                                upper_bound: *sbound
+                                                constant: *sconstant
             TMDs:
                 type: object
                 description: Design variables associated with TMDs
