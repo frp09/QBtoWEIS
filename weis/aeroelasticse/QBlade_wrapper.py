@@ -16,9 +16,8 @@ and may not be used without authorization.
 import os
 import subprocess
 
-from openfast_io.FAST_reader import InputReader_OpenFAST
-from openfast_io.FAST_writer import InputWriter_OpenFAST
-from pCrunch import AeroelasticOutput, Crunch, FatigueParams, read
+from pCrunch.openfast_readers import OpenFASTBinary, OpenFASTAscii
+from pCrunch import Crunch, FatigueParams
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from packaging import version
 import numpy as np  
@@ -43,7 +42,10 @@ magnitude_channels_default = {
     'XtbMom':  ['X_tb Mom. TWR Bot. Constr.'],
     'YtbMom':  ['Y_tb Mom. TWR Bot. Constr.'],
     'ZtbMom':  ['Z_tb Mom. TWR Bot. Constr.'],
-    'NcIMUTA': ['X_n Nac. Acc.','Y_n Nac. Acc.','Z_n Nac. Acc.']
+    'NcIMUTA': ['X_n Nac. Acc.','Y_n Nac. Acc.','Z_n Nac. Acc.'],
+    # Aero-only hub loads
+    'RtFldF':  ['Aerodynamic Thrust', 'Aerodynamic Force in Hub Y_h Direction', 'Aerodynamic Force in Hub Z_h Direction'],
+    'RtFldM':  ['Aerodynamic Moment in Hub X_h Direction', 'Aerodynamic Moment in Hub Y_h Direction', 'Aerodynamic Moment in Hub Z_h Direction']
 }
 
 fatigue_channels_default = {
@@ -53,6 +55,15 @@ fatigue_channels_default = {
     'Y_b RootBend. Mom. BLD_1': FatigueParams(slope=10),   # 'RootMyb1': FatigueParams(slope=10),
     'Y_b RootBend. Mom. BLD_2': FatigueParams(slope=10),   # 'RootMyb2': FatigueParams(slope=10),
     'Y_b RootBend. Mom. BLD_3': FatigueParams(slope=10),   # 'RootMyb3': FatigueParams(slope=10),
+    'X_b RootBend. Mom. BLD_1': FatigueParams(slope=10),   # 'RootMxb1': FatigueParams(slope=10),
+    'X_b RootBend. Mom. BLD_2': FatigueParams(slope=10),   # 'RootMxb2': FatigueParams(slope=10),
+    'X_b RootBend. Mom. BLD_3': FatigueParams(slope=10),   # 'RootMxb3': FatigueParams(slope=10),
+    'Z_b RootBend. Mom. BLD_1': FatigueParams(slope=10),   # 'RootMzb1': FatigueParams(slope=10),
+    'Z_b RootBend. Mom. BLD_2': FatigueParams(slope=10),   # 'RootMzb2': FatigueParams(slope=10),
+    'Z_b RootBend. Mom. BLD_3': FatigueParams(slope=10),   # 'RootMzb3': FatigueParams(slope=10),
+    'X_tb Mom. TWR Bot. Constr.': FatigueParams(slope=4),
+    'Y_tb Mom. TWR Bot. Constr.': FatigueParams(slope=4), 
+    'Z_tb Mom. TWR Bot. Constr.': FatigueParams(slope=4),
     'TwrBsM': FatigueParams(slope=4),
     'XtbMom': FatigueParams(slope=4),
     'YtbMom': FatigueParams(slope=4),
@@ -82,13 +93,16 @@ class QBladeWrapper:
         self.turbsim_params     = {}
         self.out_file_format    = 2
         self.delete_out_files   = True
-        self.keep_time          = False
         self.delete_simulation_artifacts = False
 
         self.goodman            = False
         self.magnitude_channels = magnitude_channels_default
         self.fatigue_channels   = fatigue_channels_default
         self.cruncher           = None
+        self.lifetime           = 0.0  # design lifetime in years the damage is scaled to, 0 for no scaling
+        self.result_names       = ()  # same order as the returned time series
+        self.case_names         = ()  # expected input case names, without .sim
+        self.keep_channels      = None  # channels to return as time series, None for all
 
     def init_crunch(self):
         if self.cruncher is None:
@@ -98,7 +112,7 @@ class QBladeWrapper:
                 fatigue_channels=self.fatigue_channels,
                 #extreme_channels=channel_extremes_default,
             )
-    
+
     def run_qblade_cases(self):
         start_time = time.time()
         
@@ -109,21 +123,24 @@ class QBladeWrapper:
         print(f"Elapsed time to complete all QBlade simulation: {elapsed_time:.2f} seconds.")
 
         if self.number_of_workers == 1:
-            self.cruncher = self.run_serial()	
+            summary_stats, extreme_table, DELs, Damage, ct =  self.run_serial()	
         else :
-            self.cruncher = self.run_multi()
+            summary_stats, extreme_table, DELs, Damage, ct =  self.run_multi()
         
-        return self.cruncher
+        return summary_stats, extreme_table, DELs, Damage, ct
     
+    def _output_files(self):
+        """Select only outputs corresponding to the registered input cases."""
+        if not self.case_names:
+            raise RuntimeError("Expected QBlade case names must be supplied before reading outputs.")
+        extension = {1: ".out", 2: ".outb"}[self.out_file_format]
+        expected = {name + "_completed" + extension for name in self.case_names}
+        return sorted(expected.intersection(os.listdir(self.QBLADE_runDirectory)))
+
     def run_multi(self,): 
         self.init_crunch()
 
-        # Filter only .out files and sort them
-        all_files_in_dir = os.listdir(self.QBLADE_runDirectory)
-        if self.out_file_format == 1:   # ASCII
-            out_files = sorted([f for f in all_files_in_dir if f.endswith(".out")])
-        elif self.out_file_format == 2: # Binary
-            out_files = sorted([f for f in all_files_in_dir if f.endswith(".outb")])
+        out_files = self._output_files()
 
         if sys.platform == "linux": # ProcessPoolExecutor is a bit quicker but doesn't work under windows
             with ProcessPoolExecutor(max_workers=self.number_of_workers) as executor:
@@ -131,41 +148,26 @@ class QBladeWrapper:
         else:
             with ThreadPoolExecutor(max_workers=self.number_of_workers) as executor:
                 results = list(executor.map(self.parallel_analyze_cases, out_files))
-        
-        # Feed the results into the cruncher object
-        for output in results:
-            self.cruncher.add_output(output)
 
-        if self.delete_simulation_artifacts:
-            # Safety check: Ensure the prefix isn't empty to avoid deleting everything
-            if self.QBLADE_namingOut:
-                all_items = os.listdir(self.QBLADE_runDirectory)
-                
-                base_name = self.QBLADE_namingOut.rsplit('_', 1)[0]
-                # Filter items that start with the simulation prefix
-                artifacts = [item for item in all_items if base_name in item]
-                
-                for item in artifacts:
-                    item_path = os.path.join(self.QBLADE_runDirectory, item)
-                    
-                    try:
-                        if os.path.isdir(item_path):
-                            shutil.rmtree(item_path)
-                            print(f"Deleted Folder: {item}")
-                        else:
-                            os.remove(item_path)
-                            print(f"Deleted File:   {item}")
-                    except Exception as e:
-                        print(f"Could not delete {item}: {e}")
+        ss = {}
+        et = {}
+        dl = {}
+        dam = {}
+        ct = []
 
-        # Delete the .out files after processing
-        elif self.delete_out_files:
-            for f in out_files:
-                os.remove(os.path.join(self.QBLADE_runDirectory, f))
-                print(f"Successfully deleted {f}.")
+        for (_name, _ss, _et, _dl, _dam, _ct) in results:
+            ss[_name] = _ss
+            et[_name] = _et
+            dl[_name] = _dl
+            dam[_name] = _dam
+            ct.append(_ct)
+            
+        processed = self._post_process_named_results(ss, et, dl, dam, ct)
 
+        # Delete the simulation files after successful post-processing.
+        self._clean_run_directory(out_files)
 
-        return self.cruncher
+        return processed
 
     def parallel_analyze_cases(self,file_name):
             QBLADE_Output_txt = os.path.join(self.QBLADE_runDirectory, file_name)
@@ -174,25 +176,64 @@ class QBladeWrapper:
     def run_serial(self):
         self.init_crunch()
 
-        # Filter only .out files and sort them
-        all_files_in_dir = os.listdir(self.QBLADE_runDirectory)
-        if self.out_file_format == 1:   # ASCII
-            out_files = sorted([f for f in all_files_in_dir if f.endswith(".out")])
-        elif self.out_file_format == 2: # Binary
-            out_files = sorted([f for f in all_files_in_dir if f.endswith(".outb")])
+        out_files = self._output_files()
+        
+        ss = {}
+        et = {}
+        dl = {}
+        dam = {}
+        ct = []
 
-        for f in out_files:
-            QBLADE_Output_txt = os.path.join(self.QBLADE_runDirectory, f)
-            output = self.analyze_cases(QBLADE_Output_txt)
-            self.cruncher.add_output(output)
-                
-        # Delete the .out files after processing
-        if self.delete_out_files:
+        for c in out_files:
+            QBLADE_Output_txt = os.path.join(self.QBLADE_runDirectory, c)
+
+            _name, _ss, _et, _dl, _dam, _ct = self.analyze_cases(QBLADE_Output_txt)
+            ss[_name] = _ss
+            et[_name] = _et
+            dl[_name] = _dl
+            dam[_name] = _dam
+            ct.append(_ct)
+        
+        processed = self._post_process_named_results(ss, et, dl, dam, ct)
+
+        # Delete the simulation files after successful post-processing.
+        self._clean_run_directory(out_files)
+
+        return processed
+
+    def _clean_run_directory(self, out_files):
+        """Delete the processed output files, or all files of this simulation."""
+        if self.delete_simulation_artifacts and self.QBLADE_namingOut:
+            # only items that start with the simulation prefix
+            base_name = self.QBLADE_namingOut.rsplit('_', 1)[0]
+            for item in os.listdir(self.QBLADE_runDirectory):
+                if item.startswith(base_name):
+                    item_path = os.path.join(self.QBLADE_runDirectory, item)
+                    if os.path.isdir(item_path):
+                        shutil.rmtree(item_path)
+                    else:
+                        os.remove(item_path)
+        elif self.delete_out_files:
             for f in out_files:
                 os.remove(os.path.join(self.QBLADE_runDirectory, f))
                 print(f"Successfully deleted {f}.")
-        
-        return self.cruncher
+
+    def _post_process_named_results(self, ss, et, dl, dam, ct):
+        """Keep the QBlade filename associated with each returned time series."""
+        self.result_names = tuple(ss)
+        if not self.result_names or len(self.result_names) != len(ct):
+            raise RuntimeError("QBlade result names and time-series count are inconsistent.")
+
+        summary_stats, _, DELs, Damage = self.cruncher.post_process(ss, et, dl, dam)
+        for table_name, table in (("summary statistics", summary_stats), ("DELs", DELs), ("damage", Damage)):
+            if not table.index.is_unique or set(table.index) != set(self.result_names):
+                raise RuntimeError(f"pCrunch {table_name} did not retain unique QBlade result filenames; positional result mapping is not safe.")
+
+        # Keep concomitant extreme events aligned with the row order actually
+        # returned by pCrunch.  Do not combine component-wise maxima.
+        extreme_table = {channel: [et[name][channel] for name in summary_stats.index] for channel in et[self.result_names[0]]}
+
+        return summary_stats, extreme_table, DELs, Damage, ct
         
     def set_environment(self):
         # Set the environment variables to include the path to the shared libraries
@@ -233,56 +274,42 @@ class QBladeWrapper:
             ]
         
         cmd = ['python', script_path] + sim_params
+        # Remove only expected outputs so a failed run cannot reuse older data.
+        for filename in self._output_files():
+            os.remove(os.path.join(self.QBLADE_runDirectory, filename))
         subprocess.run(cmd, check=True)
 
 
     def analyze_cases(self, case):
-        output_init = read(case, magnitude_channels=self.magnitude_channels)
-        output_init.fc = self.fatigue_channels
-        
-        # Make output dict
-        output_dict = {}
-        filename = os.path.basename(case)
+        reader = {1: OpenFASTAscii, 2: OpenFASTBinary}[self.out_file_format]
+        output = reader(case, magnitude_channels=self.magnitude_channels)
+        output.filepath = os.path.basename(case)
+        output.fc = self.fatigue_channels
 
         # Iterate through channels and apply scaling
-        for idx, channel in enumerate(output_init.channels):
-            # Determine the unit for the channel
-            if idx < len(output_init.units):
-                unit = output_init.units[idx]
-            else:
-                unit = None  # If no unit is provided
-
-            if unit:
+        for idx, channel in enumerate(output.channels):
+            if idx < len(output.units) and output.units[idx]:
                 # If there is a unit, scale according to the unit logic
-                scaled_data, scaled_unit = self.scale_channels(output_init.df[channel].to_numpy(), unit)
-            else:
-                # If there is no unit, check if the channel is in the no_scale_channels list
-                if channel in no_scale_channels:
-                    # If it's in the no_scale_channels list, don't scale
-                    scaled_data = output_init.df[channel].to_numpy()
-                    scaled_unit = unit
-                else:
-                    # If it's not in the list, scale by 1e-03
-                    scaled_data = output_init.df[channel].to_numpy() * 1e-03
-                    scaled_unit = unit
+                output.data[:, idx], output.units[idx] = self.scale_channels(output.data[:, idx], output.units[idx])
+            elif channel not in no_scale_channels:
+                # Magnitude channels have no unit and are scaled by 1e-03, unless listed in no_scale_channels
+                output.data[:, idx] *= 1e-03
 
-            # Store the scaled data
-            output_dict[channel] = scaled_data
-
-        # # Re-make output
-        output = AeroelasticOutput(output_dict, dlc=self.QBLADE_namingOut, name=filename,
-                                       magnitude_channels=self.magnitude_channels, fatigue_channels=self.fatigue_channels)
-        
         # Trim Data
         if self.qb_vt['QSim']['STOREFROM'] > 0.0 and not self.qb_vt['QSim']['DLCGenerator']: # in DLCGenerator QBlade never stores the values during the "tansient_time"
             output.trim_data(tmin=self.qb_vt['QSim']['STOREFROM'], tmax=self.qb_vt['QSim']['TMax'])
-        
-        if not self.keep_time:
-            output.process(goodman_correction=self.goodman)
-            output_dict = None
-            output.data = None
 
-        return output    
+        output.process(goodman_correction=self.goodman)
+
+        # pCrunch returns the damage of the simulated time only
+        damage = output.damage
+        if self.lifetime > 0.0:
+            damage = {channel: value * self.lifetime * 365.0 * 24.0 * 60.0 * 60.0 / output.elapsed_time for channel, value in damage.items()}
+
+        # copies, so the full data block is released
+        output_dict = {channel: output.data[:, idx].copy() for idx, channel in enumerate(output.channels) if not self.keep_channels or channel in self.keep_channels}
+
+        return output.filename, output.stats, output.ext_table, output.dels, damage, output_dict
 
     def qblade_version_check(self):
         match = re.search(r'(\d+\.\d+\.\d+(\.\d+)?)', self.QBlade_dll) # Extract the version from self.QBlade_dll
@@ -291,7 +318,7 @@ class QBladeWrapper:
         else:
             raise ValueError("Version number not found in QBlade_dll path.")
         
-        mp_version = "2.0.9"
+        mp_version = "2.0.8.7"
 
         if version.parse(qb_version) < version.parse(mp_version):
             print("Error: QBlade version:", version.parse(qb_version), "not compatible with QBtoWEIS. Please use QBlade Version 2.0.9 or newer.")
@@ -330,6 +357,7 @@ if __name__ == "__main__":
     qblade.QBlade_dll = dll_path
     qblade.QBlade_libs = libs_path
     qblade.QBLADE_runDirectory = run_directory
+    qblade.case_names = tuple(os.path.splitext(f)[0] for f in os.listdir(run_directory) if f.endswith('.sim'))
     qblade.QBLADE_namingOut    = naming_out
     qb_vt = {
         'QSim': {

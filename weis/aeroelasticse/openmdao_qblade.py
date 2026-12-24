@@ -34,20 +34,22 @@ import wisdem.commonse.utilities              as util
 from wisdem.rotorse.rotor_power             import eval_unsteady
 from wisdem.floatingse.floating_frame import NULL, NNODES_MAX, NELEM_MAX
 from weis.dlc_driver.dlc_generator    import DLCGenerator
-from weis.dlc_driver.dlc_generator    import DLCInstance
+from weis.dlc_driver.dlc_generator    import DLCInstance, get_dlc_label_for_aep
 from weis.aeroelasticse.CaseGen_General import CaseGen_General
 from functools import partial
 from weis.aeroelasticse.FAST_wrapper import Turbsim_wrapper, IEC_CoherentGusts
 from weis.aeroelasticse.utils import generate_wind_files
 from weis.aeroelasticse.utils import OLAFParams
 from rosco.toolbox import control_interface as ROSCO_ci
-from pCrunch import AeroelasticOutput, FatigueParams
+from pCrunch import FatigueParams
+from pCrunch.utility import weibull_mean
 from weis.control.dtqp_wrapper          import dtqp_wrapper
 from weis.aeroelasticse.CaseGen_General import case_naming
 from wisdem.inputs import load_yaml, write_yaml
 ## neccessary inputs:
 import wisdem.commonse.cross_sections as cs
 import yaml
+import fatpack
 
 from openfast_io.FAST_reader import InputReader_OpenFAST
 
@@ -55,7 +57,6 @@ from weis.aeroelasticse.QBlade_writer         import InputWriter_QBlade
 import weis.aeroelasticse.QBlade_wrapper as qbwrap
 import random
 import base64
-from openmdao.utils.mpi import MPI
 
 
 _encoded_version = 'MS4yLjA='
@@ -86,6 +87,15 @@ class QBLADELoadCases(ExplicitComponent):
     def setup(self):
         # iteration counter used as model name appendix
         self.qb_inumber = 0
+
+        # Fixed-load outer-loop support.
+        # When modeling_options['QBlade']['freeze_loads'] is True, these attributes
+        # are used by the outer loop script to freeze QBlade outputs between optimizer
+        # evaluations.  They are never set automatically — the outer loop script is
+        # responsible for toggling freeze_mode explicitly.
+        self.freeze_mode = False     # set to True by the outer loop after each QBlade run
+        self._frozen_outputs = {}    # populated at the end of the first successful QBlade run
+        self._frozen_tower_fatigue_metadata = None  # populated alongside _frozen_outputs when TowerFatigue.flag=True
         
         modopt = self.options['modeling_options']
         rotorse_options  = modopt['WISDEM']['RotorSE']
@@ -95,12 +105,59 @@ class QBLADELoadCases(ExplicitComponent):
         self.n_pc          = n_pc      = rotorse_options['n_pc']
         # Number of wind speeds for AEP calculation
         self.n_ws_aep = n_ws_aep = modopt['DLC_driver']['n_ws_aep']
+        self.n_mooring_lines = (modopt["mooring"]["n_lines"] if modopt["flags"]["mooring"] else 0)
+
+
+        damage_constraints = self.options["opt_options"].get("constraints", {}).get("damage", {})
+        self.mooring_fatigue_options = damage_constraints.get("mooring_fatigue", {})
+        self.mooring_fatigue_active = bool(self.mooring_fatigue_options.get("flag", False))
+        self.tower_fatigue_active = bool(modopt.get("TowerFatigue", {}).get("flag", False))
+        self.monopile_fatigue_active = bool(modopt.get("MonopileFatigue", {}).get("flag", False))
+        # Tower and monopile fatigue share the saved time series and case metadata.
+        self.support_fatigue_active = self.tower_fatigue_active or self.monopile_fatigue_active
+        self.fatigue_requested = self.support_fatigue_active or self.mooring_fatigue_active
+        self._qblade_case_name_to_id = {}
+        self._qblade_result_names = ()
+        self._fatigue_case_ids = ()
+        self._uls_case_ids = ()
+
+        if self.fatigue_requested:
+            configured_dlc_labels = [str(dlc.get("DLC")) for dlc in modopt.get("DLC_driver", {}).get("DLCs", [])]
+            if (not modopt["QBlade"]["simulation"].get("DLCGenerator", False) or "Custom" not in configured_dlc_labels):
+                raise ValueError(f"Tower, monopile or mooring fatigue requires DLCGenerator=True and at least one Custom DLC. Configured DLCs: {configured_dlc_labels}")
+            if modopt["QBlade"]["Turbine"].get("NOSTRUCTURE", False):
+                raise ValueError("Tower, monopile or mooring fatigue requires QBlade structural outputs; NOSTRUCTURE must be False.")
+
+        self.mooring_fatigue_stations = tuple(
+            modopt.get("QBlade", {})
+                .get("QBladeOcean", {})
+                .get("MOO_Sensors_RelPos", [])
+        )
+
+        if self.mooring_fatigue_active:
+            if not modopt["QBlade"]["flag"]:
+                raise ValueError("Mooring fatigue requires QBlade.flag=True.")
+
+            if not modopt["flags"]["mooring"]:
+                raise ValueError("Mooring fatigue requires the mooring model.")
+
+            if modopt["QBlade"]["from_qblade"]:
+                raise ValueError( "Current mooring fatigue implementation requires from_qblade=False so that the current mooring MBL is available from WISDEM.")
+
+            if not self.mooring_fatigue_stations:
+                raise ValueError("Mooring fatigue is active but MOO_Sensors_RelPos is empty.")
+
+            stations = np.asarray(self.mooring_fatigue_stations, dtype=float)
+
+            if np.any(~np.isfinite(stations)) or np.any((stations < 0.0) | (stations > 1.0)):
+                raise ValueError("MOO_Sensors_RelPos must contain finite values between 0 and 1.")
+
 
         # Environmental Conditions needed regardless of where model comes from
         self.add_input('V_cutin',     val=0.0, units='m/s',      desc='Minimum wind speed where turbine operates (cut-in)')
         self.add_input('V_cutout',    val=0.0, units='m/s',      desc='Maximum wind speed where turbine operates (cut-out)')
         self.add_input('Vrated',      val=0.0, units='m/s',      desc='rated wind speed')
-        self.add_discrete_input('turbulence_class', val='A', desc='IEC turbulence class')
+        self.add_discrete_input('turbulence_class', val='B', desc='IEC turbulence class')
         self.add_discrete_input('turbine_class',    val='I', desc='IEC turbine class')
         self.add_input('shearExp',    val=0.0,                   desc='shear exponent')
 
@@ -146,6 +203,8 @@ class QBLADELoadCases(ExplicitComponent):
             self.add_input('distance_tt_hub',       val=0.0, units='m',     desc='Vertical distance from tower top plane to hub flange')
             self.add_input('nacelle_I_TT',          val=np.zeros(6), units='kg*m**2',    desc='moments of Inertia for the nacelle [Ixx, Iyy, Izz, Ixy, Ixz, Iyz] about the tower top')
             self.add_input('tower_I_base',          val=np.zeros(6), units='kg*m**2',    desc='tower moments of inertia at the tower base')
+            self.add_input('tower_mass',            val=0.0, units='kg',                 desc='tower mass')
+            self.add_input('tower_center_of_mass',  val=0.0, units='m',                  desc='tower center of mass elevation')
             self.add_input('r',                     val=np.zeros(n_span), units='m', desc='radial positions. r[0] should be the hub location \
                 while r[-1] should be the blade tip. Any number \
                 of locations can be specified between these in ascending order.')
@@ -188,6 +247,9 @@ class QBLADELoadCases(ExplicitComponent):
             self.add_input('beam:y_sc',             val=np.zeros(n_span), units='m',        desc='center of shear position Y (in OF referecence COS)')
             # Bug to fix: m->deg
             self.add_input('beam:Tw_iner',          val=np.zeros(n_span), units='m',        desc='orientation (twist) of the section principal inertia axes with respect the blade reference plane') 
+            self.add_input('blade_mass',            val=0.0, units='kg',                    desc='mass of one blade')
+            self.add_input('blade_span_cg',         val=0.0, units='m',                     desc='spanwise blade center of gravity')
+            self.add_input('blade_moment_of_inertia', val=0.0, units='kg*m**2',             desc='blade mass moment of inertia about hub')
             
             # Chrono tower structural definition inputs
             n_height_tow = modopt['WISDEM']['TowerSE']['n_height']
@@ -236,8 +298,8 @@ class QBLADELoadCases(ExplicitComponent):
             self.add_discrete_input("platform_elem_memid", [0]*NELEM_MAX)
 
             if modopt['flags']["floating"]:
-                n_member = modopt["floating"]["members"]["n_members"]
-                for k in range(n_member):
+                n_floating_members = modopt["floating"]["members"]["n_members"]
+                for k in range(n_floating_members):
                     kname = modopt['floating']['members']['name'][k]
                     n_height_mem = modopt["floating"]["members"]["n_height"][k]
                     self.add_input(f"member{k}_{kname}:joint1", np.zeros(3), units="m")
@@ -264,7 +326,6 @@ class QBLADELoadCases(ExplicitComponent):
                         self.add_input(f"member{k}_{kname}:outer_diameter", val=np.zeros(n_height_mem), units="m")
                         self.add_input(f"member{k}_{kname}:Ca", val=np.zeros(n_height_mem))
                         self.add_input(f"member{k}_{kname}:Cd", val=np.zeros(n_height_mem))
-                        self.add_output(f"platform_member{k+1}_d", val=np.zeros(n_height_mem), units="m")
                     elif modopt["floating"]["members"]["outer_shape"][k] == "rectangular":
                         self.add_input(f"member{k}_{kname}:side_length_a", val=np.zeros(n_height_mem), units="m")
                         self.add_input(f"member{k}_{kname}:side_length_b", val=np.zeros(n_height_mem), units="m")
@@ -284,6 +345,7 @@ class QBLADELoadCases(ExplicitComponent):
             if self.options["modeling_options"]["flags"]["mooring"]:
                 n_nodes = mooropt["n_nodes"]
                 n_lines = mooropt["n_lines"]
+                self.add_input('mooring_MBL',                   val=np.zeros(n_lines), units='N')
                 self.add_input('line_diameter',                 val=np.zeros(n_lines), units='m')
                 self.add_input('line_mass_density',             val=np.zeros(n_lines), units='kg/m')
                 self.add_input('line_stiffness',                val=np.zeros(n_lines), units='N')
@@ -332,6 +394,7 @@ class QBLADELoadCases(ExplicitComponent):
             # environment inputs
             self.add_input('Hsig_wave',     val=0.0, units='m', desc='Significant wave height of incident waves')
             self.add_input('Tsig_wave',     val=0.0, units='s', desc='Peak-spectral period of incident waves')
+            self.add_input('beta_wave',    val=0.0, units='deg', desc='Incident wave propagation heading direction')   #TO DO: no connection in glue code. Look at OpnFAST implementation - connection commented there
 
             # Initial conditions
             self.add_input('U_init',             val=np.zeros(n_pc), units='m/s', desc='wind speeds')
@@ -390,12 +453,12 @@ class QBLADELoadCases(ExplicitComponent):
         self.add_output('Cp',       val=np.zeros(n_ws),                   desc='rotor aero power coefficient')
         self.add_output('Ct',       val=np.zeros(n_ws),                   desc='rotor aero thrust coefficient')
         self.add_output('Omega',    val=np.zeros(n_ws),         units='rpm',    desc='rotation speeds to run')
-        self.add_output('Omega_std',    val=np.zeros(n_ws),     units='deg',    desc='pitch angles to run')
-        self.add_output('pitch',        val=np.zeros(n_ws_aep), units='deg',    desc='pitch angles')
-        self.add_output('pitch_std',    val=np.zeros(n_ws_aep), units='deg',    desc='standard deviation of pitch angles')
-        self.add_output('Thrust',       val=np.zeros(n_ws_aep), units='N',      desc='rotor thrust')
-        self.add_output('Thrust_std',   val=np.zeros(n_ws_aep), units='N',      desc='standard deviation of rotor thrust')
-        self.add_output('AEP',          val=0.0,                units='kW*h',   desc='annual energy production reconstructed from the openfast simulations')
+        self.add_output('Omega_std',    val=np.zeros(n_ws),     units='rpm',    desc='standard deviation of rotation speeds')
+        self.add_output('pitch',        val=np.zeros(n_ws), units='deg',    desc='pitch angles')
+        self.add_output('pitch_std',    val=np.zeros(n_ws), units='deg',    desc='standard deviation of pitch angles')
+        self.add_output('Thrust',       val=np.zeros(n_ws), units='N',      desc='rotor thrust')
+        self.add_output('Thrust_std',   val=np.zeros(n_ws), units='N',      desc='standard deviation of rotor thrust')
+        self.add_output('AEP',          val=0.0,                units='kW*h',   desc='annual energy production reconstructed from the QBlade simulations')
 
 
         # Control outputs
@@ -414,6 +477,8 @@ class QBLADELoadCases(ExplicitComponent):
         self.add_output('max_RootMyc',          val=0.0,                    units='kN*m',   desc='Maximum of the signals RootMyb1, RootMyb2, ... across all n blades representing the maximum blade root out of plane moment')
         self.add_output('max_RootMzb',          val=0.0,                    units='kN*m',   desc='Maximum of the signals RootMzb1, RootMzb2, ... across all n blades representing the maximum blade root torsional moment')
         self.add_output('DEL_RootMyb',          val=0.0,                    units='kN*m',   desc='damage equivalent load of blade root flap bending moment in out-of-plane direction')
+        self.add_output('DEL_RootMxb',          val=0.0,                    units='kN*m',   desc='damage equivalent load of blade root edge bending moment in out-of-plane direction')
+        self.add_output('DEL_RootMzb',          val=0.0,                    units='kN*m',   desc='damage equivalent load of blade root tors bending moment in out-of-plane direction')
         self.add_output('max_aoa',              val=np.zeros(n_span),       units='deg',    desc='maxima of the angles of attack distributed along blade span')
         self.add_output('std_aoa',              val=np.zeros(n_span),       units='deg',    desc='standard deviation of the angles of attack distributed along blade span')
         self.add_output('mean_aoa',             val=np.zeros(n_span),       units='deg',    desc='mean of the angles of attack distributed along blade span')
@@ -423,6 +488,8 @@ class QBLADELoadCases(ExplicitComponent):
         self.add_output('hub_Mxyz',             val=np.zeros(3),    	    units='kN*m',   desc = 'Maximum hub moments in the non rotating frame')
         self.add_output('hub_Fxyz_aero', val=np.zeros(3), units='N', desc = 'Aero-only maximum hub forces in the non rotating frame')
         self.add_output('hub_Mxyz_aero', val=np.zeros(3), units='N*m', desc = 'Aero-only maximum hub moments in the non rotating frame')
+        self.add_output('AeroThrust',           val=0.0,    	            units='kN',     desc = 'Maximum aerodynamic thrust')
+        self.add_output('max_AeroThrust_ratio', val=0.0,    	                            desc = 'ratio of maximum aerodynamic thrust to maximum allowable aerodynamic thrust')
 
         # Tower related outputs
         self.add_output('max_TwrBsMyt',         val=0.0,                    units='kN*m',   desc='maximum of L2-norm of tower base moment around x,y,z') #'maximum of tower base bending moment in fore-aft direction')
@@ -464,6 +531,18 @@ class QBLADELoadCases(ExplicitComponent):
         self.add_output('Max_Offset',           val=0.0,                    units='m',      desc='Maximum distance in surge/sway direction')
         self.add_output('Mean_PtfmPitch',       val=0.0,                                    desc='Maximum of mean platform pitch angles over a set of QBlade simulations')
 
+        # Mooring line outputs
+        if modopt["flags"]["mooring"]:
+            self.add_output("Max_MoorLineTension", val=np.zeros(self.n_mooring_lines), units="N", desc="Maximum tension in each mooring line")
+            self.add_output("moor_axial_load_ratio", val=np.zeros(self.n_mooring_lines), desc="ULS axial load utilization of each mooring line")
+            if self.mooring_fatigue_active:
+                fatigue_shape = (self.n_mooring_lines, len(self.mooring_fatigue_stations))
+                self.add_output("mooring_fatigue_load_sum", val=np.zeros(fatigue_shape), desc="Annual probability-weighted sum of rainflow tension ranges raised to tn_m; frozen load-side fatigue quantity.")
+                self.add_output("mooring_fatigue_damage", val=np.zeros(fatigue_shape), desc="Lifetime Miner damage for each mooring line and sensor station.")
+                self.add_output("mooring_fatigue_constr", val=np.zeros(fatigue_shape), desc="DFF times lifetime mooring fatigue damage.")
+
+
+            
         # Fatigue output
         self.add_output('damage_blade_root_sparU',  val=0.0, desc="Miner's rule cumulative damage to upper spar cap at blade root")
         self.add_output('damage_blade_root_sparL',  val=0.0, desc="Miner's rule cumulative damage to lower spar cap at blade root")
@@ -478,11 +557,43 @@ class QBLADELoadCases(ExplicitComponent):
 
         self.add_discrete_output('ts_out_dir', val={})
 
+        self.add_discrete_output('tower_fatigue_ts_dir',          val="")
+        self.add_discrete_output('tower_fatigue_case_names',      val=())
+        self.add_discrete_output('tower_fatigue_case_probability', val=())
+        self.add_discrete_output('tower_fatigue_case_files',      val=())
+        self.add_discrete_output('tower_fatigue_load_channels',   val=())
+        self.add_discrete_output('monopile_fatigue_load_channels', val=())
+
     def compute(self, inputs, outputs, discrete_inputs, discrete_outputs):
         print("############################################################")
         print(f"The WEIS-QBlade component with version number: {__version__} is called")
         print("############################################################")
-        
+
+        modopt_top = self.options['modeling_options']
+        # Fixed-load freeze: return the previously computed outputs without running QBlade.
+        # Only active when modeling_options['QBlade']['freeze_loads'] is True AND the outer
+        # loop script has set self.freeze_mode = True after a successful QBlade evaluation.
+        # qb_inumber is intentionally NOT incremented so directory naming stays consistent.
+        if modopt_top['QBlade']['freeze_loads'] and self.freeze_mode and self._frozen_outputs:
+            print("[QBLADELoadCases] freeze_loads is active — returning frozen loads, skipping QBlade")
+            for name, val in self._frozen_outputs.items():
+                outputs[name] = val
+            
+            # Frozen QBlade load effects, current mooring resistance.
+            if (modopt_top["flags"]["mooring"] and not modopt_top["QBlade"]["from_qblade"]):
+                outputs = self._update_mooring_constraints(inputs, outputs)      
+                
+            if self.support_fatigue_active:
+                if self._frozen_tower_fatigue_metadata is None:
+                    raise ValueError(
+                        "freeze_loads is active with tower or monopile fatigue, but no "
+                        "fatigue metadata snapshot exists. A fresh QBlade evaluation must "
+                        "complete before freeze_loads can be used with TowerFatigue."
+                    )
+                for k, v in self._frozen_tower_fatigue_metadata.items():
+                    discrete_outputs[k] = copy.deepcopy(v)
+            return
+
         cache = self.options['cache']
 
         # Inside compute(self, inputs, outputs, ...)
@@ -534,15 +645,205 @@ class QBLADELoadCases(ExplicitComponent):
             # Write input QB files and run QB
             if not qb_vt['QSim']['DLCGenerator']:
                 self.write_QBLADE(qb_vt, inputs, discrete_inputs)
-            dlc_generator = self.run_QBLADE(inputs, discrete_inputs, qb_vt)
-            # post process results
-            self.post_process(dlc_generator, inputs, discrete_inputs, outputs, discrete_outputs) # Case list??
+            summary_stats, extreme_table, DELs, Damage, chan_time, dlc_generator = self.run_QBLADE(inputs, discrete_inputs, qb_vt)
+            # post process results; if every run failed there are no channels: flag the evaluation as failed instead
+            failed = self.read_failure_log().get(f"iteration_{self.qb_inumber:03d}", {}).get("failed_simulations") or []
+            if dlc_generator is not None and len(set(failed)) >= dlc_generator.n_cases:
+                print(f"All {dlc_generator.n_cases} QBlade simulations failed: qblade_failed = 2, other outputs not updated.")
+                outputs['qblade_failed'] = 2
+            else:
+                self.post_process(summary_stats, extreme_table, DELs, Damage, chan_time, inputs, outputs, discrete_inputs, dlc_generator, discrete_outputs)
 
             self.qb_inumber += 1
+
+    def _select_dlc_cases(self, dlc_generator):
+        """Select fatigue and ULS cases from the configured DLC population.
+
+        Custom cases are the lifetime fatigue population. If any non-Custom
+        DLCs are configured, they are the ULS population; otherwise Custom
+        cases are also used for ULS. Selection is based on configured cases,
+        never on which simulations happened to succeed.
+        """
+        if dlc_generator is None:
+            if self.fatigue_requested:
+                raise ValueError("Tower or mooring fatigue requires Custom DLC cases.")
+
+            self._fatigue_case_ids = ()
+            self._uls_case_ids = ()
+            return
+
+        self._fatigue_case_ids = tuple(i for i, case in enumerate(dlc_generator.cases) if case.label == "Custom")
+        non_custom_case_ids = tuple(i for i, case in enumerate(dlc_generator.cases) if case.label != "Custom")
+
+        # If non-Custom DLCs exist, they are used for ULS.
+        # Otherwise Custom cases are also used for ULS.
+        self._uls_case_ids = (non_custom_case_ids or self._fatigue_case_ids)
+
+        if self.fatigue_requested and not self._fatigue_case_ids:
+            raise ValueError("Tower or mooring fatigue requires at least one Custom DLC.")
+
+        # Custom probabilities are also consumed by the generic DEL/damage
+        # and, when applicable, AEP post-processing. Validate every Custom
+        # probability without modifying or normalizing the supplied weights.
+        for case_id in self._fatigue_case_ids:
+            probability = float(dlc_generator.cases[case_id].probability)
+
+            if not np.isfinite(probability) or probability < 0.0:
+                raise ValueError(f"Custom DLC case {case_id} probability must be finite and non-negative; got {probability!r}.")
+
+              
+    def _register_qblade_cases(self, case_names):
+        """Register the full QBlade case name against its global case ID."""
+        if not case_names or len(set(case_names)) != len(case_names):
+            raise ValueError("QBlade case names must be non-empty and unique.")
+        self._qblade_case_name_to_id = {str(case_name): case_id for case_id, case_name in enumerate(case_names)}
+
+    def _qblade_case_id(self, label):
+        """Resolve a .sim/.out/.outb/result label to the global QBlade case ID."""
+        name = str(label).replace("\\", "/").rsplit("/", 1)[-1]
+        if name.endswith(".sim"):
+            name = name[:-4]
+        else:
+            for suffix in (".outb", ".out"):
+                if name.endswith(suffix):
+                    name = name[:-len(suffix)]
+                    break
+            if name.endswith("_completed"):
+                name = name[:-10]
+
+        if name not in self._qblade_case_name_to_id:
+            raise RuntimeError(f"Unknown QBlade case {label!r}; cannot associate it with a global DLC ID.")
+        return self._qblade_case_name_to_id[name]
+
+    def _timeseries_case_row_map(self, chan_time, n_cases, failed_sim_ids):
+        """Map global case IDs to rows in chan_time using wrapper result names."""
+        if len(self._qblade_result_names) != len(chan_time):
+            raise RuntimeError(f"QBlade time-series/name count mismatch: names={len(self._qblade_result_names)}, time_series={len(chan_time)}.")
+
+        case_ids = [self._qblade_case_id(name) for name in self._qblade_result_names]
+        if len(set(case_ids)) != len(case_ids):
+            raise RuntimeError(f"Duplicated QBlade time-series case IDs: {case_ids}")
+        invalid = [case_id for case_id in case_ids if case_id < 0 or case_id >= n_cases]
+        if invalid:
+            raise RuntimeError(f"QBlade time-series case IDs outside [0, {n_cases - 1}]: {invalid}")
+
+        failed_set = set(int(case_id) for case_id in (failed_sim_ids or []))
+        returned_failed = sorted(failed_set.intersection(case_ids))
+        if returned_failed:
+            raise RuntimeError(f"QBlade returned time series for cases marked failed: {returned_failed}.")
+
+        return {case_id: row_position for row_position, case_id in enumerate(case_ids)}
+
+    def _prepare_uls_results(self, summary_stats, extreme_table, dlc_generator, failed_sim_ids):
+        """Return ULS views only when structural tower/mooring loads are used."""
+        flags = self.options["modeling_options"]["flags"]
+        if (dlc_generator is None or self.qb_vt["Turbine"]["NOSTRUCTURE"] or not (flags.get("tower", False) or flags.get("mooring", False))):
+            return summary_stats, extreme_table
+
+        self._select_dlc_cases(dlc_generator)
+        case_to_row = self._result_case_row_map(summary_stats, dlc_generator.n_cases, failed_sim_ids, "summary statistics table")
+
+        missing_uls = [case_id for case_id in self._uls_case_ids if case_id not in case_to_row]
+        if missing_uls:
+            logger.warning(f"Skipping failed/missing ULS QBlade cases: {missing_uls}.")
+
+        rows = [case_to_row[case_id] for case_id in self._uls_case_ids if case_id in case_to_row]
+        if not rows:
+            raise RuntimeError("No QBlade cases are available for tower/mooring ULS evaluation.")
+        if any(len(events) != len(summary_stats) for events in extreme_table.values()):
+            raise RuntimeError("QBlade extreme events are not aligned with summary statistics.")
+
+        uls_summary_stats = summary_stats.iloc[rows].copy()
+        uls_extreme_table = {channel: [events[row] for row in rows] for channel, events in extreme_table.items()}
+        
+        return uls_summary_stats, uls_extreme_table
+
+    def _coerce_hydro_pair(self, raw_value, field_name, member_name):
+        if isinstance(raw_value, np.ndarray):
+            values = raw_value.flatten().tolist()
+        elif isinstance(raw_value, (list, tuple)):
+            values = list(raw_value)
+        else:
+            values = [raw_value]
+
+        if len(values) == 0:
+            raise ValueError(f"QBladeOcean: {field_name}[{member_name}] is empty. Expected scalar or list with one/two entries.")
+
+        try:
+            values = [float(v) for v in values]
+        except Exception as exc:
+            raise ValueError(
+                f"QBladeOcean: {field_name}[{member_name}] contains non-numeric entries: {values}"
+            ) from exc
+
+        if len(values) > 2:
+            logger.warning(
+                f"QBladeOcean: {field_name}[{member_name}] has {len(values)} values. Using the first two only."
+            )
+
+        if len(values) == 1:
+            return [values[0], values[0]]
+
+        return [values[0], values[1]]
+
+    def _normalize_qblade_ocean_hydro_coefficients(self, qb_vt, modopt):
+        qbo = qb_vt.get('QBladeOcean', {})
+        if not qbo.get('override_morison_coefficients', False):
+            return
+
+        is_floating = modopt['flags']['floating']
+        if is_floating:
+            member_names = list(modopt['floating']['members']['name'])
+        else:
+            member_names = ['monopile']
+
+        required_fields = ('HydroCdN', 'HydroCaN')
+        optional_fields = ('HydroCpN', 'HydroCdNy', 'HydroCaNy', 'HydroCpNy', 'HydroCdA', 'HydroCaA', 'HydroCpA')
+
+        for field_name in required_fields + optional_fields:
+            raw_value = qbo.get(field_name, {})
+            normalized = {}
+
+            if isinstance(raw_value, dict):
+                field_map = dict(raw_value)
+                if not is_floating and 'monopile' not in field_map and len(field_map) == 1:
+                    legacy_key = next(iter(field_map.keys()))
+                    logger.warning(
+                        f"QBladeOcean: remapping {field_name} key '{legacy_key}' to 'monopile' for fixed-bottom cases."
+                    )
+                    field_map = {'monopile': field_map[legacy_key]}
+
+                missing = [name for name in member_names if name not in field_map]
+                if field_name in required_fields and missing:
+                    raise ValueError(
+                        f"QBladeOcean: missing {field_name} entries for members {missing}. "
+                        f"Expected keys: {member_names}"
+                    )
+
+                for name in member_names:
+                    if name in field_map:
+                        normalized[name] = self._coerce_hydro_pair(field_map[name], field_name, name)
+                    else:
+                        normalized[name] = [0.0, 0.0]
+            else:
+                logger.warning(
+                    f"QBladeOcean: legacy scalar/list format for {field_name} is deprecated. "
+                    "Please switch to {member_name: [start, end]}. Auto-converting for now."
+                )
+                legacy_pair = self._coerce_hydro_pair(raw_value, field_name, 'legacy')
+                for name in member_names:
+                    normalized[name] = legacy_pair.copy()
+
+            qbo[field_name] = normalized
+
+        qb_vt['QBladeOcean'] = qbo
 
     def update_QBLADE_model(self, qb_vt, inputs, discrete_inputs):
         modopt = self.options['modeling_options']
         precision = int(5) # Number of decimal places to round to
+
+        if modopt['flags']['offshore'] and qb_vt['QBladeOcean'].get('override_morison_coefficients', False):
+            self._normalize_qblade_ocean_hydro_coefficients(qb_vt, modopt)
 
         if modopt['flags']['offshore']:
             # qb_vt['QSim']['ISOFFSHORE'] = 0 # Use QBladeOcean if not set in modeling inputs TODO: should be 1 once testing is done
@@ -574,7 +875,8 @@ class QBLADELoadCases(ExplicitComponent):
         qb_vt['Main']['NacCMx']         = round(inputs['nacelle_cm'][0], precision)
         qb_vt['Main']['NacCMy']         = round(inputs['nacelle_cm'][1], precision)
         qb_vt['Main']['NacCMz']         = round(inputs['nacelle_cm'][2], precision)
-        qb_vt['Main']['NacYIner']       = round(inputs['nacelle_I_TT'][2] + inputs['tower_I_base'][2]/3.0, precision)
+        tower_yaw_inertia = 0.0 if qb_vt['Tower']['lumped_tower_inertia'] else inputs['tower_I_base'][2]/3.0
+        qb_vt['Main']['NacYIner']       = round(inputs['nacelle_I_TT'][2] + tower_yaw_inertia, precision)
         qb_vt['Main']['HubMass']        = round(inputs['hub_system_mass'][0], precision)
         qb_vt['Main']['HubIner']        = round(inputs['hub_system_I'][0], precision)
 
@@ -597,7 +899,6 @@ class QBLADELoadCases(ExplicitComponent):
          # qb_vt['Aero']['BlPos']          = r # --> BlSpn in OpenFast
         qb_vt['Aero']['BlPos']          = inputs['ref_axis_blade'][:,2] + inputs['Rhub'][0]
         qb_vt['Aero']['NumBlNds']       = self.n_span
-        BlCrvAC, BlSwpAC = self.get_ac_axis(inputs)
         qb_vt['Aero']['BlTwist']        = inputs['theta']
         qb_vt['Aero']['BlChord']        = inputs['chord']
         qb_vt['Aero']['XOffset']        =  inputs['ref_axis_blade'][:,1]
@@ -610,11 +911,6 @@ class QBLADELoadCases(ExplicitComponent):
         if qb_vt['Aero']['AFTabMod'] == 1:
             # If AFTabMod is the default coming form the schema, check the value from WISDEM, which might be set to 2 if more Re per airfoil are defined in the geometry yaml
             qb_vt['Aero']['AFTabMod'] = modopt["WISDEM"]["RotorSE"]["AFTabMod"]
-        # if self.n_tab > 1 and qb_vt['Aero']['AFTabMod'] == 1:
-        #     raise Exception('This case has to be implemented in the WEIS QBldae coupling')
-        # elif self.n_tab > 1 and qb_vt['Aero']['AFTabMod'] == 2:
-        #     raise Exception('This case has to be implemented in the WEIS QBldae coupling. The case of multiple user defined tables and multiple RE was triggered')
-        
         for i in range(self.n_span): # No of blade radial stations
             qb_vt['Aero']['af_data'].append([])
 
@@ -623,10 +919,7 @@ class QBLADELoadCases(ExplicitComponent):
             elif qb_vt['Aero']['AFTabMod'] == 2:
                 loop_index = self.n_Re
             else:
-                # loop_index = self.n_tab
-                #loop_index = self.n_tab
-                print("Something about n_tab and DAC.  Should not get here")
-                breakpoint()
+                raise Exception(f"AFTabMod {qb_vt['Aero']['AFTabMod']} is not implemented in the QBlade coupling")
 
             for j in range(loop_index): # Number of tabs or Re
                 if qb_vt['Aero']['AFTabMod'] == 1:
@@ -673,10 +966,11 @@ class QBLADELoadCases(ExplicitComponent):
             beta =  (qb_vt['Blade']['CRITDAMP']/100) / (np.pi * inputs['flap_freq'])
             qb_vt['Blade']['RAYLEIGHDMP'] = float(beta)
 
+        qb_vt['Blade']['r_curved'], qb_vt['Blade']['LENFRACT'] = self.calc_fractional_curved_length(inputs['ref_axis_blade'])
+
         if not modopt['SONATA']['flag'] and not qb_vt['Blade'].get('beamdyn_file'):
             strpit    =  inputs['beam:Tw_iner'] - inputs['theta']
         
-            qb_vt['Blade']['r_curved'], qb_vt['Blade']['LENFRACT'] = self.calc_fractional_curved_length(inputs['ref_axis_blade'])
             qb_vt['Blade']['MASSD']     =  inputs['beam:rhoA']
             # rotation_angle = np.radians(90.0 - strpit) # Calculate the rotation angle for coordinate transformation from OpenFAST to QBlade Chrono
             # qb_vt['Blade']['EIx']       =  abs(inputs['beam:EIxx'] * np.cos(rotation_angle) - inputs['beam:EIyy'] * np.sin(rotation_angle))
@@ -821,6 +1115,27 @@ class QBLADELoadCases(ExplicitComponent):
                 qb_vt['Blade_6x6']['M56'].append(inertia_matrix[4, 5])
                 qb_vt['Blade_6x6']['M66'].append(inertia_matrix[5, 5])
 
+        if qb_vt['Blade']['lumped_blade_inertia']:
+            if qb_vt['Blade_6x6']:
+                raise ValueError("lumped_blade_inertia is only supported for the standard blade model.")
+            mass = float(inputs['blade_mass'][0])
+            r_cg = float(inputs['blade_span_cg'][0])
+            inertia_hub = float(inputs['blade_moment_of_inertia'][0])
+            if mass <= 0. or not inputs['r'][0] <= r_cg <= inputs['r'][-1]:
+                raise ValueError('Invalid blade mass or spanwise CG.')
+            inertia_cg = inertia_hub - mass * r_cg**2
+            tolerance = 1.e-10 * max(abs(inertia_hub), 1.)
+            if inertia_cg < -tolerance:
+                raise ValueError('Equivalent blade inertia at the CG is negative.')
+            inertia_cg = max(inertia_cg, 0.)
+            position = float(np.interp(r_cg, inputs['r'], qb_vt['Blade']['LENFRACT']))
+            if not 0. <= position <= 1. or not np.isclose(inertia_cg + mass * r_cg**2, inertia_hub):
+                raise ValueError('Invalid equivalent lumped blade inertia.')
+            qb_vt['Blade']['DISCTYPE'] = 0
+            qb_vt['Blade']['DISC'] = 2
+            qb_vt['Blade']['ADDMASS'] = [position, mass, inertia_cg]
+            qb_vt['Blade']['MASSD'] = np.zeros_like(qb_vt['Blade']['MASSD'])
+
         ## Tower structural definition inputs
         # TODO OpenFAST seperates the tower dfinition in sectional and nodal properties. Nodal being the description used for Aerodyn while the sectional 
         # properties are used for ElastoDyn. QBlade defines the tower within 1 file only, hence, the nodal properties are interpolated onto the sectional positions
@@ -864,6 +1179,42 @@ class QBLADELoadCases(ExplicitComponent):
         qb_vt['Tower']['YCS']       = np.zeros_like(sec_loc)
         qb_vt['Tower']['DIA']       = twr_aero_d_sections
         qb_vt['Tower']['CD']        = twr_aero_cd
+
+        if qb_vt['Tower']['lumped_tower_inertia']:
+            # Condense the same distributed mass table written for the full
+            # QBlade model.  The WISDEM aggregate tower properties can differ
+            # from this table, so use its exact piecewise-linear mass moments.
+            tower_height = float(qb_vt['Main']['TWRHEIGHT'])
+            z = tower_height * qb_vt['Tower']['LENFRACT']
+            mass_density = qb_vt['Tower']['MASSTUNER'] * qb_vt['Tower']['MASSD']
+            dz = np.diff(z)
+            mass_slope = np.diff(mass_density) / dz
+            mass_offset = mass_density[:-1] - mass_slope * z[:-1]
+
+            mass = np.sum(mass_offset * dz + 0.5 * mass_slope * (z[1:]**2 - z[:-1]**2))
+            first_moment = np.sum(0.5 * mass_offset * (z[1:]**2 - z[:-1]**2)
+                                  + mass_slope / 3.0 * (z[1:]**3 - z[:-1]**3))
+            second_moment = np.sum(mass_offset / 3.0 * (z[1:]**3 - z[:-1]**3)
+                                   + mass_slope / 4.0 * (z[1:]**4 - z[:-1]**4))
+            z_cg = first_moment / mass
+
+            inertia_base = inputs['tower_I_base']
+            inertia_base = inertia_base.copy()
+            inertia_base[:2] = second_moment
+            inertia_base[2] /= 3.0
+            inertia_cg = inertia_base.copy()
+            inertia_cg[:2] -= mass * z_cg**2
+            tolerance = 1.e-10 * max(np.max(np.abs(inertia_base)), 1.)
+            if mass <= 0. or tower_height <= 0. or not 0. <= z_cg <= tower_height:
+                raise ValueError('Invalid tower mass or center of mass.')
+            if np.any(inertia_cg[:3] < -tolerance):
+                raise ValueError('Equivalent tower inertia at the CG is negative.')
+            inertia_cg[:3] = np.maximum(inertia_cg[:3], 0.)
+            position = float(z_cg / tower_height)
+            qb_vt['Tower']['DISCTYPE'] = 0
+            qb_vt['Tower']['DISC'] = 2
+            qb_vt['Tower']['ADDMASS'] = [position, mass, *inertia_cg]
+            qb_vt['Tower']['MASSD'] = np.zeros_like(qb_vt['Tower']['MASSD'])
     
         ## Sub-Structure QBladeOcean structural definition inputs
         if modopt['flags']['offshore']: # only if an offshore turbine is modeled
@@ -875,10 +1226,12 @@ class QBLADELoadCases(ExplicitComponent):
             if not qb_vt['QBladeOcean']['override_wave']:
                 qb_vt['QBladeOcean']['SIGHEIGHT'] = float(inputs['Hsig_wave'][0])
                 qb_vt['QBladeOcean']['PEAKPERIOD'] = float(inputs['Tsig_wave'][0])
+                qb_vt['QBladeOcean']['DIRMEAN'] = float(inputs['beta_wave'][0])   #TO DO: this is a single "mean" value for multiple simulations? COde seems to only pass once through this function
             else:
                 if len(qb_vt['QSim']['MEANINF']) != len(qb_vt['QBladeOcean']['SIGHEIGHT']) != len(qb_vt['QBladeOcean']['PEAKPERIOD']):
                     qb_vt['QBladeOcean']['SIGHEIGHT'] = np.ones_like(qb_vt['QSim']['MEANINF']) * 5
                     qb_vt['QBladeOcean']['PEAKPERIOD'] = np.ones_like(qb_vt['QSim']['MEANINF']) * 1
+                    qb_vt['QBladeOcean']['DIRMEAN'] = np.zeros_like(qb_vt['QSim']['MEANINF'])
                     logger.warning("WARNING: inconsistent number of cases found len(SIGHEIGHT) != len(PEAKPERIOD) != len(MEANINF)! 'SIGHEIGHT' and 'PEAKPERIOD' are set to default values (5m and 10s)")
             
             if modopt['flags']['monopile']:
@@ -963,18 +1316,21 @@ class QBLADELoadCases(ExplicitComponent):
                 qb_vt['QBladeOcean']['SubConstr_DoF_rZ'] = np.ones_like(subconstraint)
                 qb_vt['QBladeOcean']['TP_INTERFACE_POS'] = joints_xyz[tp_index, :] # this is not an input in windIO for monopiles. we'll use the maximum z elevation instead
 
-                # Find the members where the 9 channels of SubDyn should be placed for pos-processing purposes
-                grid_joints_monopile = (joints_xyz[:,2] - joints_xyz[0,2]) / (joints_xyz[-1,2] - joints_xyz[0,2])
-                n_channels = 9
-                grid_target = np.linspace(0., 0.999999999, n_channels)
-                idx_out = [np.where(grid_i >= grid_joints_monopile)[0][-1] for grid_i in grid_target]
-                idx_out = np.unique(idx_out)
-                qb_vt['QBladeOcean']['NSub_Sensors'] = len(idx_out)
-                qb_vt['QBladeOcean']['SUB_Sensors'] = [idx+1 for idx in idx_out] # index of the member
-                qb_vt['QBladeOcean']['SUB_Sensors_RelPos'] =  [0] * (len(idx_out) - 1) + [1.0]  # relative position along the member, should be 0 except for the last one
-                self.Z_out_QBO_mpl = [grid_joints_monopile[i] for i in idx_out]
-                del idx_out
-                
+                # Place sensors along exposed members, including the top endpoint.
+                grid = (joints_xyz[:, 2] - joints_xyz[0, 2]) / (joints_xyz[-1, 2] - joints_xyz[0, 2])
+                targets = np.linspace(0., 0.999999999, 9)
+                indices = np.unique(np.searchsorted(grid, targets, side='right') - 1)
+                # A single member needs both a mudline and a top sensor.
+                if len(indices) == 1:
+                    indices = np.repeat(indices, 2)
+                relative_positions = np.zeros(len(indices))
+                relative_positions[-1] = 1.
+                qb_vt['QBladeOcean']['NSub_Sensors'] = len(indices)
+                qb_vt['QBladeOcean']['SUB_Sensors'] = (indices + 1).tolist()
+                qb_vt['QBladeOcean']['SUB_Sensors_RelPos'] = relative_positions.tolist()
+                self.Z_out_QBO_mpl = (grid[indices] + relative_positions *
+                                     (grid[indices + 1] - grid[indices])).tolist()
+
             elif modopt['flags']['floating']: 
                 qb_vt['QBladeOcean']['ISFLOATING']  =  True
                 qb_vt['QBladeOcean']['SUB_MASS']    =  float(inputs["platform_mass"][0])
@@ -992,30 +1348,74 @@ class QBLADELoadCases(ExplicitComponent):
                 t_coarse = np.array([])
                 subconstraint_TP = np.array([])
                 members_name = []
+                # Rectangular member accumulators
+                side_a_coarse = np.array([])
+                side_b_coarse = np.array([])
+                diam_rect_coarse = np.array([])
+                elem_is_rect = np.array([], dtype=bool)
+                member_joint_start = {}  # k -> 0-based joint index of first node (all members)
+                member_joint_end   = {}  # k -> 0-based joint index of last node (all members)
+                member_cd_reduced = np.array([])
+                member_ca_reduced = np.array([])
+                member_cp_reduced = np.array([])
+                member_cdy_reduced = np.array([])
+                member_cay_reduced = np.array([])
+                member_cpy_reduced = np.array([])
 
                 # Look over members and grab all nodes and internal connections
                 n_member = modopt["floating"]["members"]["n_members"]
+                n_floating_members = n_member
                 for k in range(n_member):
-                    
-                    member_shape = modopt['floating']['members']['outer_shape'][k]
+                    outer_shape_k = modopt["floating"]["members"]["outer_shape"][k]
+                    name = modopt["floating"]["members"]["name"][k]
 
-                    kname = modopt['floating']['members']['name'][k]
-                    s_grid = inputs[f"member{k}_{kname}:s"]
+                    s_grid = inputs[f"member{k}_{name}:s"]
+                    i_cd = np.atleast_1d(inputs[f"member{k}_{name}:Cd"])
+                    i_ca = np.atleast_1d(inputs[f"member{k}_{name}:Ca"])
 
-                    if member_shape == 'circular':
-                        idiam = inputs[f"member{k}_{kname}:outer_diameter"]
-                        i_dim = idiam
-                    elif member_shape == 'rectangular': # doesn't wor for rectangular members yet.
-                        i_a = inputs[f"member{k}_{kname}:side_length_a"]
-                        i_b = inputs[f"member{k}_{kname}:side_length_b"]
-                        i_dim = i_a
-    
+                    if qb_vt['QBladeOcean']['override_morison_coefficients']:
+                        # For now coefficients are treated as constant per member.
+                        # We consume the first value; this can be extended later via interpolation.
+                        cd0 = float(qb_vt['QBladeOcean']['HydroCdN'][name][0])
+                        ca0 = float(qb_vt['QBladeOcean']['HydroCaN'][name][0])
+                        cp0 = float(qb_vt['QBladeOcean'].get('HydroCpN', {}).get(name, [0.0, 0.0])[0])
+                    else:
+                        cd0 = float(i_cd[0])
+                        ca0 = float(i_ca[0])
+                        cp0 = 1.0   # default cp = 1
+                        if i_cd.size > 1 and not np.allclose(i_cd, cd0):
+                            logger.warning(
+                                f"QBladeOcean: member{k}_{name}:Cd varies along member length; using first value ({cd0}) for HYDROMEMBERCOEFF mapping."
+                            )
+                        if i_ca.size > 1 and not np.allclose(i_ca, ca0):
+                            logger.warning(
+                                f"QBladeOcean: member{k}_{name}:Ca varies along member length; using first value ({ca0}) for HYDROMEMBERCOEFF mapping."
+                            )
+
+                    # if the member is rectangular also assign coefficients in the y-direction    
+                    if outer_shape_k == "rectangular":
+                        i_side_a = inputs[f"member{k}_{name}:side_length_a"]
+                        i_side_b = inputs[f"member{k}_{name}:side_length_b"]
+                        idiam = np.maximum(i_side_a, i_side_b)  # use max dimension as reference for grid generation
+                        if qb_vt['QBladeOcean']['override_morison_coefficients']:
+                            cdy0 = float(qb_vt['QBladeOcean'].get('HydroCdNy', {}).get(name, [0.0, 0.0])[0])
+                            cay0 = float(qb_vt['QBladeOcean'].get('HydroCaNy', {}).get(name, [0.0, 0.0])[0])
+                            cpy0 = float(qb_vt['QBladeOcean'].get('HydroCpNy', {}).get(name, [cp0, cp0])[0])
+                        else:
+                            i_cdy = np.atleast_1d(inputs[f"member{k}_{name}:Cdy"])
+                            i_cay = np.atleast_1d(inputs[f"member{k}_{name}:Cay"])
+                            cdy0 = float(i_cdy[0])
+                            cay0 = float(i_cay[0])
+                            cpy0 = cp0  # no separate y-direction pressure in geometry; mirror x-direction value
+
+                    else:
+                        idiam = inputs[f"member{k}_{name}:outer_diameter"]
                     s_coarse = make_coarse_grid(s_grid, idiam)
-                    s_coarse = np.unique( np.minimum( np.maximum(s_coarse, inputs[f"member{k}_{kname}:s_ghost1"]), inputs[f"member{k}_{kname}:s_ghost2"]) )
+                    s_coarse = np.unique( np.minimum( np.maximum(s_coarse, inputs[f"member{k}_{name}:s_ghost1"]), inputs[f"member{k}_{name}:s_ghost2"]) )
                     id_coarse = np.interp(s_coarse, s_grid, idiam)
-                    it_coarse = util.sectional_interp(s_coarse, s_grid, inputs[f"member{k}_{kname}:wall_thickness"])
-                    xyz0 = inputs[f"member{k}_{kname}:joint1"]
-                    xyz1 = inputs[f"member{k}_{kname}:joint2"]
+                    it_coarse = util.sectional_interp(s_coarse, s_grid, inputs[f"member{k}_{name}:wall_thickness"])
+                    xyz0 = inputs[f"member{k}_{name}:joint1"]
+                    xyz1 = inputs[f"member{k}_{name}:joint2"]
                     dxyz = xyz1 - xyz0
                     inode_xyz = np.outer(s_coarse, dxyz) + xyz0[np.newaxis, :]
 
@@ -1077,7 +1477,44 @@ class QBLADELoadCases(ExplicitComponent):
                     nk = joints_xyz.shape[0]
                     N1 = np.append(N1, nk + inode_range + 1)
                     N2 = np.append(N2, nk + inode_range + 2)
-                    d_coarse = np.append(d_coarse, id_coarse) 
+                    n_new_elems = len(inode_range)
+
+                    member_cd_reduced = np.append(member_cd_reduced, np.full(n_new_elems, cd0))
+                    member_ca_reduced = np.append(member_ca_reduced, np.full(n_new_elems, ca0))
+                    member_cp_reduced = np.append(member_cp_reduced, np.full(n_new_elems, cp0))
+                    if outer_shape_k == "rectangular":
+                        member_cdy_reduced = np.append(member_cdy_reduced, np.full(n_new_elems, cdy0))
+                        member_cay_reduced = np.append(member_cay_reduced, np.full(n_new_elems, cay0))
+                        member_cpy_reduced = np.append(member_cpy_reduced, np.full(n_new_elems, cpy0))
+                    else:
+                        member_cdy_reduced = np.append(member_cdy_reduced, np.full(n_new_elems, cd0))
+                        member_cay_reduced = np.append(member_cay_reduced, np.full(n_new_elems, ca0))
+                        member_cpy_reduced = np.append(member_cpy_reduced, np.full(n_new_elems, cp0))
+
+
+                    if outer_shape_k == "rectangular":
+                        # Interpolate side_a and side_b at node positions along the member
+                        s_nodes = np.linspace(0.0, 1.0, inode_xyz.shape[0])
+                        ia_nodes = np.interp(s_nodes, s_grid, i_side_a)
+                        ib_nodes = np.interp(s_nodes, s_grid, i_side_b)
+                        ia_elems = (ia_nodes[:-1] + ia_nodes[1:]) / 2
+                        ib_elems = (ib_nodes[:-1] + ib_nodes[1:]) / 2
+                        side_a_coarse    = np.append(side_a_coarse,    ia_elems)
+                        side_b_coarse    = np.append(side_b_coarse,    ib_elems)
+                        diam_rect_coarse = np.append(diam_rect_coarse, np.sqrt((ia_elems*ib_elems)/np.pi)*2)#   np.maximum(ia_elems, ib_elems))
+                        elem_is_rect     = np.append(elem_is_rect,     np.ones(n_new_elems, dtype=bool))
+                        d_coarse         = np.append(d_coarse,         np.zeros(n_new_elems))  # placeholder
+                        member_joint_start[k] = nk
+                        member_joint_end[k]   = nk + inode_xyz.shape[0] - 1
+                    else:
+                        d_coarse      = np.append(d_coarse,      id_coarse)
+                        side_a_coarse = np.append(side_a_coarse, np.zeros(n_new_elems))
+                        side_b_coarse = np.append(side_b_coarse, np.zeros(n_new_elems))
+                        diam_rect_coarse = np.append(diam_rect_coarse, np.zeros(n_new_elems))
+                        elem_is_rect  = np.append(elem_is_rect,  np.zeros(n_new_elems, dtype=bool))
+                        member_joint_start[k] = nk
+                        member_joint_end[k]   = nk + inode_xyz.shape[0] - 1
+
                     t_coarse = np.append(t_coarse, it_coarse)  
                     joints_xyz = np.append(joints_xyz, inode_xyz, axis=0)
 
@@ -1138,57 +1575,217 @@ class QBLADELoadCases(ExplicitComponent):
                 qb_vt['QBladeOcean']['SubConstr_DoF_rZ'] = np.ones_like(subconstraint_TP)
 
 
+            if not modopt['flags']['floating']:
+                # Keep empty floating-member bookkeeping so shared downstream blocks
+                # can run for monopile and floating without extra branching.
+                n_floating_members = 0
+                member_joint_start = {}
+                member_joint_end = {}
+
             ## The following needs to be set for all offshore substructure files:
             # Hydro Coefficients floater    
             floater_hydro_cdN = np.empty(0)
             floater_hydro_caN = np.empty(0)
             floater_hydro_cpN = np.empty(0) 
-            floater_hydro_cdA = np.empty(0)   
-            floater_hydro_caA = np.empty(0)
-            floater_hydro_cpA = np.empty(0)
             nfloater_hydro_coeffs = 0
 
-            # if 1 global hydro coefficient is set by the user, it is used for all members
-            if qb_vt['QBladeOcean']['override_morison_coefficients']:
-                floater_hydro_cdN = np.append(floater_hydro_cdN, qb_vt['QBladeOcean']['HydroCdN'])
-                floater_hydro_caN = np.append(floater_hydro_caN, qb_vt['QBladeOcean']['HydroCaN'])
-                floater_hydro_cpN = np.append(floater_hydro_cpN, qb_vt['QBladeOcean']['HydroCpN'])    
-                floater_hydro_cdA = np.append(floater_hydro_cdA, qb_vt['QBladeOcean']['HydroCdA'])
-                floater_hydro_caA = np.append(floater_hydro_caA, qb_vt['QBladeOcean']['HydroCaA'])
-                floater_hydro_cpA = np.append(floater_hydro_cpA, qb_vt['QBladeOcean']['HydroCpA'])   
-                nfloater_hydro_coeffs = 1    
+            # Separate dedup maps: circular members → HYDROMEMBERCOEFF (x-direction only)
+            #                      rectangular members → HYDROMEMBERCOEFF_RECT (x + y direction)
+            floater_hydro_rect_cdNx = np.empty(0)
+            floater_hydro_rect_caNx = np.empty(0)
+            floater_hydro_rect_cpNx = np.empty(0)
+            floater_hydro_rect_cdNy = np.empty(0)
+            floater_hydro_rect_caNy = np.empty(0)
+            floater_hydro_rect_cpNy = np.empty(0)
+
+            if modopt['flags']['floating']:
+                if member_cd_reduced.shape[0] != n_members:
+                    raise RuntimeError(
+                        f"QBladeOcean: member coefficient bookkeeping mismatch (n_members={n_members}, cd_entries={member_cd_reduced.shape[0]})."
+                    )
+
+                if qb_vt['QBladeOcean']['POTFLOW']:
+                    if np.any(np.abs(member_ca_reduced) > 0.0) or np.any(np.abs(member_cp_reduced) > 0.0):
+                        logger.warning(
+                            "QBladeOcean: POTFLOW=True, forcing member CaN and CpN to 0.0 to avoid double-counting added mass with radiation terms."
+                        )
+
+                    member_ca_reduced[:] = 0.0
+                    member_cp_reduced[:] = 0.0
+                    member_cay_reduced[elem_is_rect] = 0.0
+                    member_cpy_reduced[elem_is_rect] = 0.0
+
+                circ_coeff_map = {}
+                rect_coeff_map = {}
+                hycoid = np.zeros(n_members, dtype=np.int_)
+                hycoid_rect = np.zeros(n_members, dtype=np.int_)
+                for i in range(n_members):
+                    cd_i  = float(member_cd_reduced[i])
+                    ca_i  = float(member_ca_reduced[i])
+                    cp_i  = float(member_cp_reduced[i])
+                    cdy_i = float(member_cdy_reduced[i])
+                    cay_i = float(member_cay_reduced[i])
+                    cpy_i = float(member_cpy_reduced[i])
+                    if elem_is_rect[i]:
+                        # Rectangular members keep an independent coefficient table.
+                        key = (round(cd_i, 8), round(ca_i, 8), round(cp_i, 8),
+                               round(cdy_i, 8), round(cay_i, 8), round(cpy_i, 8))
+                        if key not in rect_coeff_map:
+                            rect_coeff_map[key] = len(floater_hydro_rect_cdNx) + 1
+                            floater_hydro_rect_cdNx = np.append(floater_hydro_rect_cdNx, cd_i)
+                            floater_hydro_rect_caNx = np.append(floater_hydro_rect_caNx, ca_i)
+                            floater_hydro_rect_cpNx = np.append(floater_hydro_rect_cpNx, cp_i)
+                            floater_hydro_rect_cdNy = np.append(floater_hydro_rect_cdNy, cdy_i)
+                            floater_hydro_rect_caNy = np.append(floater_hydro_rect_caNy, cay_i)
+                            floater_hydro_rect_cpNy = np.append(floater_hydro_rect_cpNy, cpy_i)
+                        hycoid_rect[i] = rect_coeff_map[key]
+                        hycoid[i] = 0  # not used in HYDROMEMBERCOEFF for rect members
+                    else:
+                        # Circular members use the standard HYDROMEMBERCOEFF table.
+                        key = (round(cd_i, 8), round(ca_i, 8), round(cp_i, 8))
+                        if key not in circ_coeff_map:
+                            circ_coeff_map[key] = len(floater_hydro_cdN) + 1
+                            floater_hydro_cdN = np.append(floater_hydro_cdN, cd_i)
+                            floater_hydro_caN = np.append(floater_hydro_caN, ca_i)
+                            floater_hydro_cpN = np.append(floater_hydro_cpN, cp_i)
+                        hycoid[i] = circ_coeff_map[key]
+                        hycoid_rect[i] = 0  # not used in HYDROMEMBERCOEFF_RECT for circ members
+            else:
+                # Monopile path has no rectangular-member table; keep placeholders
+                # because later shared assignments expect these arrays to exist.
+                elem_is_rect = np.zeros(n_members, dtype=bool)
+                hycoid_rect = np.zeros(n_members, dtype=np.int_)
+                if qb_vt['QBladeOcean']['override_morison_coefficients']:
+                    # For fixed-bottom we currently keep one constant coefficient per member.
+                    # The member is monopile, so we use the first entry in the normalized pair.
+                    cd0 = float(qb_vt['QBladeOcean']['HydroCdN']['monopile'][0])
+                    ca0 = float(qb_vt['QBladeOcean']['HydroCaN']['monopile'][0])
+                    cp0 = float(qb_vt['QBladeOcean']['HydroCpN']['monopile'][0])
+                    floater_hydro_cdN = np.array([cd0], dtype=float)
+                    floater_hydro_caN = np.array([ca0], dtype=float)
+                    floater_hydro_cpN = np.array([cp0], dtype=float)
+                    nfloater_hydro_coeffs = floater_hydro_cdN.shape[0]
+                    hycoid = np.ones(n_members, dtype=np.int_)
+                else:
+                    hycoid = np.zeros(n_members, dtype=np.int_)
+            qb_vt['QBladeOcean']['HyCoID'] = hycoid
+            qb_vt['QBladeOcean']['HyCoID_rect'] = hycoid_rect
+            if modopt['flags']['floating']:
+                nfloater_hydro_coeffs = floater_hydro_cdN.shape[0]
+            # SUBMEMBERS HyCoID offset is deferred until after mooring coefficients are
+            # concatenated (ncoefficients). Store raw hycoid_rect (1-based within rect table)
+            # for now; the final shift is applied after the Hydrodynamic Coefficients block.
+            hycoid_submem = np.where(elem_is_rect, hycoid_rect, hycoid).astype(np.int_)
+            qb_vt['QBladeOcean']['HyCoID_submem'] = hycoid_submem
 
             qb_vt['QBladeOcean']['NJoints'] = n_joints
             qb_vt['QBladeOcean']['JointID'] = ijoints
             qb_vt['QBladeOcean']['Jointxi'] = joints_xyz[:,0]
             qb_vt['QBladeOcean']['Jointyi'] = joints_xyz[:,1]
             qb_vt['QBladeOcean']['Jointzi'] = joints_xyz[:,2]
-            if not 'NElements' in qb_vt['QBladeOcean']: # if flexible members were defined we don't want to assign regid members as well, #TODO: should both be possible?
-                qb_vt['QBladeOcean']['NElementsRigid'] = imembers
-                qb_vt['QBladeOcean']['DIAMETER'] = d_coarse # members have constant diameters in QBlade
-            qb_vt['QBladeOcean']['ElemID'] = imembers
-            qb_vt['QBladeOcean']['MASSD'] = np.ones(n_members) * 0.0001 # no distributed mass for now, set tiny mass to not confuse QBladeOcean
+
+            # Split elements into circular and rectangular.  Circular elements get ElemIDs
+            # 1..n_circ; rectangular elements get (n_circ+1)..(n_circ+n_rect).  This ensures
+            # unique, contiguous IDs across SUBELEMENTSRIGID and SUBELEMENTSRIGID_RECT.
+            n_circ_elems = int(np.sum(~elem_is_rect))
+            n_rect_elems = int(np.sum(elem_is_rect))
+            new_elm_ids = np.zeros(n_members, dtype=np.int_)
+            if n_circ_elems > 0:
+                new_elm_ids[~elem_is_rect] = np.arange(1, n_circ_elems + 1, dtype=np.int_)
+            if n_rect_elems > 0:
+                new_elm_ids[elem_is_rect] = np.arange(n_circ_elems + 1, n_circ_elems + n_rect_elems + 1, dtype=np.int_)
+
+            if not 'NElements' in qb_vt['QBladeOcean']: # if flexible members were defined we don't want to assign rigid members as well, #TODO: should both be possible?
+                if n_circ_elems > 0:
+                    circ_elem_ids = np.arange(1, n_circ_elems + 1, dtype=np.int_)
+                    qb_vt['QBladeOcean']['NElementsRigid'] = circ_elem_ids
+                    qb_vt['QBladeOcean']['ElemID']         = circ_elem_ids
+                    qb_vt['QBladeOcean']['DIAMETER']       = d_coarse[~elem_is_rect]
+                    qb_vt['QBladeOcean']['MASSD']          = np.ones(n_circ_elems) * 0.0001
+            if n_rect_elems > 0:
+                rect_elem_ids = np.arange(n_circ_elems + 1, n_circ_elems + n_rect_elems + 1, dtype=np.int_)
+                qb_vt['QBladeOcean']['NElementsRigidRect'] = rect_elem_ids
+                qb_vt['QBladeOcean']['ElemID_rect']        = rect_elem_ids
+                qb_vt['QBladeOcean']['SIDE_A']             = side_a_coarse[elem_is_rect]
+                qb_vt['QBladeOcean']['SIDE_B']             = side_b_coarse[elem_is_rect]
+                qb_vt['QBladeOcean']['DIAMETER_rect']      = diam_rect_coarse[elem_is_rect]
+                qb_vt['QBladeOcean']['MASSD_rect']         = np.ones(n_rect_elems) * 0.0001
+                # Per-element HyCoID for rectangular members (indexes into HYDROMEMBERCOEFF_RECT)
+                qb_vt['QBladeOcean']['HyCoID_rect_elem']   = hycoid_rect[elem_is_rect]
+                n_rect_coeffs = floater_hydro_rect_cdNx.shape[0]
+                qb_vt['QBladeOcean']['HydroCdNx'] = floater_hydro_rect_cdNx
+                qb_vt['QBladeOcean']['HydroCaNx'] = floater_hydro_rect_caNx
+                qb_vt['QBladeOcean']['HydroCpNx'] = floater_hydro_rect_cpNx
+                qb_vt['QBladeOcean']['HydroCdNy'] = floater_hydro_rect_cdNy
+                qb_vt['QBladeOcean']['HydroCaNy'] = floater_hydro_rect_caNy
+                qb_vt['QBladeOcean']['HydroCpNy'] = floater_hydro_rect_cpNy
+                qb_vt['QBladeOcean']['CoeffID_rect'] = np.arange(n_rect_coeffs, dtype=np.int_) + 1  # offset applied after mooring
+                qb_vt['QBladeOcean']['MCFC_rect']    = np.ones(n_rect_coeffs, dtype=np.int_) * qb_vt['QBladeOcean']['MCFC']
+
             qb_vt['QBladeOcean']['NSubMembers'] = n_members
             qb_vt['QBladeOcean']['MemID'] = imembers
             qb_vt['QBladeOcean']['Jnt1ID'] = N1
             qb_vt['QBladeOcean']['Jnt2ID'] = N2
-            qb_vt['QBladeOcean']['ElmID'] = imembers
+            qb_vt['QBladeOcean']['ElmID'] = new_elm_ids
             qb_vt['QBladeOcean']['ElmRot'] = np.zeros_like(imembers)
-            if qb_vt['QBladeOcean']['override_morison_coefficients']:
-                qb_vt['QBladeOcean']['HyCoID'] = np.ones_like(imembers) # member coefficients
-                qb_vt['QBladeOcean']['AxHyCoID'] = ijoints
-                qb_vt['QBladeOcean']['AxHyCoJnts'] = ijoints # joint coefficients
-                qb_vt['QBladeOcean']['CdA'] = np.ones_like(ijoints)*floater_hydro_cdA
-                qb_vt['QBladeOcean']['CaA'] = np.ones_like(ijoints)*floater_hydro_caA
-                qb_vt['QBladeOcean']['CpA'] = np.ones_like(ijoints)*floater_hydro_cpA
+
+            # Build HYDROJOINTCOEFF arrays from CdEnd/CaEnd geometry fields.
+            # End joints use CdEnd/CaEnd from the geometry yaml if provided, else zero.
+            CdA_arr = np.zeros(n_joints)
+            CaA_arr = np.zeros(n_joints)
+            CpA_arr = np.zeros(n_joints)
+            warned_potflow_joint_ca = False
+            wt_fp_member_by_name = {}
+            if n_floating_members > 0:
+                wt_fp_members = self.options['wt_init'].get("components", {}).get("floating_platform", {}).get("members", [])
+                # Name-based lookup avoids fragile ordering assumptions between wt_init and modopt
+                wt_fp_member_by_name = {m.get("name", ""): m for m in wt_fp_members}
+            for k in range(n_floating_members):
+                if k not in member_joint_start:
+                    continue
+                j1_0 = member_joint_start[k]  # 0-based index
+                j2_0 = member_joint_end[k]    # 0-based index
+                mem_name = modopt["floating"]["members"]["name"][k]
+                member_data = wt_fp_member_by_name.get(mem_name, {})
+                if qb_vt['QBladeOcean']['override_morison_coefficients']:
+                    # Use schema-documented per-member axial overrides (HydroCdA/HydroCaA/HydroCpA)
+                    cd_end_vals = qb_vt['QBladeOcean'].get('HydroCdA', {}).get(mem_name, [0.0, 0.0])
+                    ca_end_vals = qb_vt['QBladeOcean'].get('HydroCaA', {}).get(mem_name, [0.0, 0.0])
+                    cp_end_vals = qb_vt['QBladeOcean'].get('HydroCpA', {}).get(mem_name, [0.0, 0.0])
+                else:
+                    # Fall back to geometry CdEnd/CaEnd fields from wt_init
+                    cd_end_vals = member_data.get("CdEnd", [0.0, 0.0])
+                    ca_end_vals = member_data.get("CaEnd", [0.0, 0.0])
+                    cp_end_vals = [0.0, 0.0]
+                CdA_arr[j1_0] = float(cd_end_vals[0])
+                CdA_arr[j2_0] = float(cd_end_vals[-1])
+                CpA_arr[j1_0] = float(cp_end_vals[0])
+                CpA_arr[j2_0] = float(cp_end_vals[-1])
+                if qb_vt['QBladeOcean']['POTFLOW']:
+                    if (not warned_potflow_joint_ca) and (np.abs(float(ca_end_vals[0])) > 0.0 or np.abs(float(ca_end_vals[-1])) > 0.0):
+                        logger.warning(
+                            "QBladeOcean: POTFLOW=True, forcing joint CaA values to 0.0 to avoid double-counting added mass with radiation terms."
+                        )
+                        warned_potflow_joint_ca = True
+                    CaA_arr[j1_0] = 0.0
+                    CaA_arr[j2_0] = 0.0
+                else:
+                    CaA_arr[j1_0] = float(ca_end_vals[0])
+                    CaA_arr[j2_0] = float(ca_end_vals[-1])
+            has_joint_coeffs = np.any(CdA_arr != 0) or np.any(CaA_arr != 0) or np.any(CpA_arr != 0)
+            if has_joint_coeffs:
+                qb_vt['QBladeOcean']['AxHyCoID']  = ijoints
+                qb_vt['QBladeOcean']['AxHyCoJnts']= ijoints
+                qb_vt['QBladeOcean']['CdA'] = CdA_arr
+                qb_vt['QBladeOcean']['CaA'] = CaA_arr
+                qb_vt['QBladeOcean']['CpA'] = CpA_arr                                                                      
             else:
-                qb_vt['QBladeOcean']['HyCoID'] = np.zeros_like(imembers)
                 qb_vt['QBladeOcean']['AxHyCoID'] = np.empty(0)
             qb_vt['QBladeOcean']['IsBuoy'] = np.ones_like(imembers)*qb_vt['QBladeOcean']['IsBuoy']
             qb_vt['QBladeOcean']['MaGrID'] = np.zeros_like(imembers)
             qb_vt['QBladeOcean']['FldArea'] = np.zeros_like(imembers)
             qb_vt['QBladeOcean']['MemberName'] = members_name
-
+           
             # Determine discretization length of the members. The length of a discretized element is set to 10% of the distance between the joints
             if not qb_vt.get('QBladeOcean', {}).get('ElmDsc'):  # if provided in the modeling_options, the user can define the discretization length
                 ElmDsc = np.zeros(0)
@@ -1206,7 +1803,6 @@ class QBLADELoadCases(ExplicitComponent):
                 qb_vt['QBladeOcean']['ElmDsc'] = qb_vt['QBladeOcean']['ElmDsc']
 
                 
-        
             if modopt['flags']['mooring']:
                 mooropt = modopt["mooring"]
                 
@@ -1224,23 +1820,35 @@ class QBLADELoadCases(ExplicitComponent):
                 moorint_hydro_cp = np.ones(len(inputs["line_transverse_added_mass"]))
                 # these two don't really exist in QBlade for Mooring Lines
                 
-                # calculate E from EA
-                moo_diameter = inputs['line_diameter']
+                # Use nominal studless-chain diameter for E and I, volume diameter for hydrodynamics.
+                moo_diameter = inputs['line_diameter'].copy()
+                moo_diameter[np.asarray(mooropt['line_material']) == 'chain'] /= 1.8
                 moo_area = np.pi * (moo_diameter / 2)**2
                 moo_e = inputs["line_stiffness"] / moo_area
-                moo_iy = np.pi * (moo_diameter / 2)**4 / 64 
+                moo_iy = np.pi * moo_diameter**4 / 64
                 qb_vt['QBladeOcean']['MooEI'] = moo_e * moo_iy
-                qb_vt['QBladeOcean']['MooDiameter'] = moo_diameter
+                qb_vt['QBladeOcean']['MooDiameter'] = inputs['line_diameter']
 
                 # Mooring members
-                # TODO generalize a bit
-                con1 = []
-                con2 = []
-                for i, row in enumerate(inputs['nodes_location_full']):
-                    if mooropt["node_type"][i] == "fixed":
-                        con1.append(f"GRD_{row[0]}_{row[1]}")
-                    elif mooropt["node_type"][i] == "vessel":
-                        con2.append(f"FLT_{row[0]}_{row[1]}_{row[2]}")
+                node_idx = {name: i for i, name in enumerate(mooropt["node_names"])}
+
+                def qblade_connection(node_name):
+                    if node_name not in node_idx:
+                        raise ValueError(f'Mooring node "{node_name}" does not exist.')
+                    
+                    i = node_idx[node_name]
+                    xyz = inputs["nodes_location_full"][i]
+                    node_type = mooropt["node_type"][i]
+
+                    if node_type == "fixed":
+                        return f"GRD_{xyz[0]}_{xyz[1]}"
+                    if node_type == "vessel":
+                        return f"FLT_{xyz[0]}_{xyz[1]}_{xyz[2]}"
+
+                    raise NotImplementedError(f'QBlade mooring node "{node_name}" has unsupported node_type "{node_type}".')
+
+                con1 = [qblade_connection(node) for node in mooropt["node1"]]
+                con2 = [qblade_connection(node) for node in mooropt["node2"]]
                 
                 ########## This is required to interpret the HEXAFLOAT ##########
                 # for i, node in enumerate(mooropt['node_names']): 
@@ -1278,7 +1886,16 @@ class QBLADELoadCases(ExplicitComponent):
                 qb_vt['QBladeOcean']['HydroCpN'] = floater_hydro_cpN
             icoefficients = np.arange(ncoefficients, dtype=np.int_) + 1
             qb_vt['QBladeOcean']['CoeffID']  =  icoefficients
-            qb_vt['QBladeOcean']['MCFC']     =  np.ones_like(imembers)*qb_vt['QBladeOcean']['MCFC']
+            qb_vt['QBladeOcean']['MCFC']     =  np.ones(ncoefficients, dtype=np.int_)*qb_vt['QBladeOcean']['MCFC']
+            # Apply final offset to rect CoeffIDs and SUBMEMBERS HyCoID now that ncoefficients is known.
+            if 'CoeffID_rect' in qb_vt['QBladeOcean']:
+                qb_vt['QBladeOcean']['CoeffID_rect'] += ncoefficients
+                hycoid_r = qb_vt['QBladeOcean']['HyCoID_rect']
+                qb_vt['QBladeOcean']['HyCoID_submem'] = np.where(
+                    hycoid_r > 0,
+                    hycoid_r + ncoefficients,
+                    qb_vt['QBladeOcean']['HyCoID_submem']
+                ).astype(np.int_)
         
         # Tower inputs for rigid simulations
         if qb_vt['Turbine']['NOSTRUCTURE']:
@@ -1365,8 +1982,22 @@ class QBLADELoadCases(ExplicitComponent):
 
     def run_QBLADE(self, inputs, discrete_inputs, qb_vt):
         modopt          = self.options['modeling_options']
-        path2qb_dll     = modopt['General']['qblade_configuration']['path2qb_dll']
-        self.qb_vt = qb_vt 
+        # QBLADE_DLL_PATH, if set, overrides modeling_options so the same yaml
+        # can be shared across machines without each contributor hardcoding
+        # their own local QBlade install path.
+        path2qb_dll     = os.environ.get(
+            'QBLADE_DLL_PATH',
+            modopt['General']['qblade_configuration']['path2qb_dll'],
+        )
+        if not path2qb_dll or path2qb_dll.lower() == 'none':
+            raise ValueError(
+                "QBlade is active (QBlade.flag=True) but no QBlade shared library "
+                "path is configured. Set modeling_options['General']"
+                "['qblade_configuration']['path2qb_dll'] in your modeling-options "
+                "yaml, or set the QBLADE_DLL_PATH environment variable to your "
+                "local QBlade .dll/.so path."
+            )
+        self.qb_vt = qb_vt
         
         dlc_generator = None # Do this to avoid error when no DLCs are generated
 
@@ -1426,6 +2057,8 @@ class QBLADELoadCases(ExplicitComponent):
             for i_DLC in range(len(DLCs)):
                 DLCopt = DLCs[i_DLC]
                 dlc_generator.generate(DLCopt['DLC'], DLCopt)
+
+            self._select_dlc_cases(dlc_generator)
             
             # Initialize parametric inputs
             WindFile_type = np.zeros(dlc_generator.n_cases, dtype=int)
@@ -1511,15 +2144,23 @@ class QBLADELoadCases(ExplicitComponent):
             self.TStart = [c.transient_time for c in dlc_generator.cases]
             dlc_label = [c.label for c in dlc_generator.cases]
             
+            if len(case_name) != dlc_generator.n_cases:
+                raise RuntimeError(f"Generated {len(case_name)} QBlade case names for {dlc_generator.n_cases} global DLC cases.")
+            self._register_qblade_cases(case_name)
+
             # Merge various cases into single case matrix
             case_df = pd.DataFrame(case_list)
             case_df.index = case_name
-            # Add case name and dlc label to front for readability
+            # Add case name, global ID and dlc label to front for readability
             case_df.insert(0,'DLC',dlc_label)
+            case_df.insert(0,'global_case_id',np.arange(dlc_generator.n_cases))
             case_df.insert(0,'case_name',case_name)
             text_table = case_df.to_string(index=False)
 
-            self.write_QBLADE_DLCGenerator(qb_vt, inputs, discrete_inputs,case_list,case_name)
+            # Custom DLC cases with turbine_status parked-idling are simulated with a free rotor and no controller
+            idling = [c.label == 'Custom' and c.turbine_status == 'parked-idling' for c in dlc_generator.cases]
+
+            self.write_QBLADE_DLCGenerator(qb_vt, inputs, discrete_inputs,case_list,case_name,idling)
 
             # Write the text table to a yaml, text file
             write_yaml(case_df.to_dict(),os.path.join(self.QBLADE_runDirectory,'case_matrix_combined.yaml'))
@@ -1544,6 +2185,7 @@ class QBLADELoadCases(ExplicitComponent):
         qblade.QBlade_dll           = os.path.join(weis_dir,path2qb_dll)
         qblade.QBLADE_runDirectory  = self.QBLADE_runDirectory
         qblade.QBLADE_namingOut     = self.QBLADE_namingOut
+        qblade.case_names           = tuple(self._qblade_case_name_to_id)
         qblade.qb_vt                = self.qb_vt
         qblade.qb_inumber           = self.qb_inumber 
         qblade.cl_devices            = modopt['General']['qblade_configuration']['cl_devices']
@@ -1553,7 +2195,6 @@ class QBLADELoadCases(ExplicitComponent):
         qblade.store_qprs           = modopt['General']['qblade_configuration']['store_qprs']
         qblade.out_file_format      = modopt['General']['qblade_configuration']['out_file_format']
         qblade.delete_out_files     = modopt['General']['qblade_configuration']['delete_out_files']
-        qblade.keep_time            = modopt['General']['qblade_configuration']['keep_time']
         qblade.delete_simulation_artifacts = modopt['General']['qblade_configuration']['delete_simulation_artifacts']
         
         qblade.channels = self.output_channels()
@@ -1606,9 +2247,7 @@ class QBLADELoadCases(ExplicitComponent):
             # Low speed shaft fatigue
             # Convert ultstress and S_intercept values to kPa with 1e-3 factor # 
             lss_fatigue = FatigueParams(load2stress=1.0,
-                                        dnv_name='B1',
-                                        dnv_type='air',
-                                        units='kPa',
+                                        slope=inputs['lss_wohlerexp'],
                                         ultimate_stress=1e-3*inputs['lss_ultstress'],
                                         S_intercept=1e-3*inputs['lss_wohlerA'])        
             for s in ['Ax','Sh']:
@@ -1624,17 +2263,10 @@ class QBLADELoadCases(ExplicitComponent):
                         else:
                             magnitude_channels[f'LSShft{s}{k}{x}a'] = ['Y_h For. Hub Const.', 'Z_h For. Hub Const.'] if ik==0 else ['Y_h Mom. Hub Const.', 'Z_h Mom. Hub Const.'] # TODO: Equivalent sensors in QBlade are required
 
-            # Aero-only hub loads
-            magnitude_channels["RtFldF"] = ["Aerodynamic Thrust", "Aerodynamic Force in Hub Y_h Direction", "Aerodynamic Force in Hub Z_h Direction"]
-            magnitude_channels["RtFldM"] = ["Aerodynamic Moment in Hub X_h Direction", "Aerodynamic Moment in Hub Y_h Direction", "Aerodynamic Moment in Hub Z_h Direction"]
-
-
             # Fatigue at the tower base
             # Convert ultstress and S_intercept values to kPa with 1e-3 factor
             tower_fatigue_base = FatigueParams(load2stress=1.0,
-                                               dnv_name='D',
-                                               dnv_type='air',
-                                               units='kPa',
+                                               slope=inputs['tower_wohlerexp'][0],
                                                ultimate_stress=1e-3*inputs['tower_ultstress'][0],
                                                S_intercept=1e-3*inputs['tower_wohlerA'][0])
             for s in ['Ax','Sh']:
@@ -1651,9 +2283,7 @@ class QBLADELoadCases(ExplicitComponent):
             # Fatigue at monopile base (mudline)
             if modopt['flags']['monopile']:
                 monopile_fatigue_base = FatigueParams(load2stress=1.0,
-                                                      dnv_name='D',
-                                                      dnv_type='sea',
-                                                      units='Pa',
+                                                      slope=inputs['monopile_wohlerexp'][0],
                                                       ultimate_stress=inputs['monopile_ultstress'][0],
                                                       S_intercept=inputs['monopile_wohlerA'][0])
                 for s in ['Ax','Sh']:
@@ -1667,26 +2297,26 @@ class QBLADELoadCases(ExplicitComponent):
                             # magnitude_channels[f'M1N1{s}{k}K{x}e'] = [f'M1N1{k}K{x}e'] if x=='z' else [f'M1N1{k}Kxe', f'M1N1{k}Kye']
                             magnitude_channels[f'M1N1{s}{k}K{x}e'] = [f'{x}_l {k}. SUB_member_0 pos 0.000'] if x=='Z' else [f'X_l {k}. SUB_member_0 pos 0.000', f'Y_l {k}. SUB_member_0 pos 0.000']
 
-            # Fatigue of mooring lines
-            if modopt['flags']['mooring']:
-                mooring_fatigue = FatigueParams(
-                    slope = 3,      # For chain
-                    load2stress=1.0,      # Placeholder
-                    ultimate_stress=1e6,  # Placeholder
-                    S_intercept=1.2e11    # Chain value
-                    )
-                for i_line in range(modopt['mooring']['n_lines']):
-                    fatigue_channels[f'Abs. For. MOO line{i_line+1} - Ground'] = mooring_fatigue
-                    fatigue_channels[f'Abs. For. MOO line{i_line+1} - Floater'] = mooring_fatigue
             # X_l For. SUB_member_{member-1} pos {rel_member_pos:.3f}
 
-            qblade.goodman            = modopt['General']['goodman_correction'] # Where does this get placed in schema?
+            qblade.goodman            = modopt['General']['goodman_correction']
+            qblade.lifetime           = float(inputs['lifetime'][0])
             qblade.fatigue_channels   = fatigue_channels
             qblade.magnitude_channels = magnitude_channels
 
-        self.cruncher = qblade.run_qblade_cases()
+        # Holding every channel of every case can take more memory than a node has. Without
+        # floating or mooring measures, only the saved channels are used after the statistics.
+        if not self.options['modeling_options']['flags']['floating']:
+            saved_channels = self._qblade_timeseries_channels()
+            if saved_channels:
+                qblade.keep_channels = set(saved_channels) | {f'Pitch Angle BLD_{i}' for i in (1, 2, 3)}
 
-        return dlc_generator
+        summary_stats, extreme_table, DELs, Damage, chan_time = qblade.run_qblade_cases()
+        self._qblade_result_names = tuple(qblade.result_names)
+        if len(self._qblade_result_names) != len(chan_time):
+            raise RuntimeError("QBlade wrapper returned inconsistent result-name/time-series counts.")
+
+        return summary_stats, extreme_table, DELs, Damage, chan_time, dlc_generator
 
     def run_TurbSim(self, qb_vt):
         self.qb_vt = qb_vt
@@ -1747,10 +2377,14 @@ class QBLADELoadCases(ExplicitComponent):
                 channels_out += [f'Z_b Rot.Def. BLD_1 pos {bld_station[0]:.3f} [deg]']
                 channels_out += [f'X_c Aero. Force BLD_1 pos {bld_station[0]:.3f} [N/m]']
                 channels_out += [f'Y_c Aero. Force BLD_1 pos {bld_station[0]:.3f} [N/m]']
+                #channels_out += [f'Axial Induction BLD_1 pos {bld_station[0]:.3f} [-]']
+                #channels_out += [f'Lift Coefficient BLD_1 pos {bld_station[0]:.3f} [-]']
+                #channels_out += [f'Drag Coefficient BLD_1 pos {bld_station[0]:.3f} [-]']
                 channels_out += [f'Z_l For. BLD_2 pos {bld_station[1]:.3f} [N]']
                 channels_out += [f'X_l Mom. BLD_2 pos {bld_station[1]:.3f} [Nm]']
                 channels_out += [f'Y_l Mom. BLD_2 pos {bld_station[1]:.3f} [Nm]']
                 channels_out += [f'Angle of Attack BLD_2 pos {bld_station[1]:.3f} [deg]']
+
                 
                 if self.n_blades == 3:
                     channels_out += [f'Z_l For. BLD_3 pos {bld_station[2]:.3f} [N]']
@@ -1798,8 +2432,19 @@ class QBLADELoadCases(ExplicitComponent):
             
             if modopt['flags']['floating']:
                 channels_out += ["NP Trans. X_g [m]", "NP Trans. Y_g [m]", "NP Trans. Z_g [m]", "NP Roll X_l [deg]", "NP Pitch Y_l [deg]", "NP Yaw Z_l [deg]"]
-                channels_out += ["Abs. For. MOO line1 - Ground [N]", "Abs. For. MOO line2 - Ground [N]", "Abs. For. MOO line3 - Ground [N]"]
-                channels_out += ["Abs. For. MOO line1 - Floater [N]", "Abs. For. MOO line2 - Floater [N]", "Abs. For. MOO line3 - Floater [N]"]
+                channels_out += [f'X_l Mean Tension MOO line{i+1} [N]' for i in range(self.n_mooring_lines)]
+                channels_out += [f'Abs. For. MOO line{i+1} - Floater [N]' for i in range(self.n_mooring_lines)]
+                
+                # Axial mooring forces required for fatigue analysis
+                if self.mooring_fatigue_active:
+                    moo_stations = self.qb_vt['QBladeOcean'].get('MOO_Sensors_RelPos', [])
+
+                    if not moo_stations:
+                        raise ValueError("Mooring fatigue constraint is active but MOO_Sensors_RelPos is empty.")
+
+                    channels_out += [f'X_l For. MOO line{i+1} pos {station:.3f} [N]' for i in range(self.n_mooring_lines) for station in moo_stations]
+
+
             # Sensors required for monopile post-processing
             if modopt['flags']['monopile']:
                 for idx, member in enumerate (self.qb_vt['QBladeOcean']['SUB_Sensors']):
@@ -1859,6 +2504,9 @@ class QBLADELoadCases(ExplicitComponent):
             cases = len(qb_vt['QSim']['MEANINF'])
             module = 'QSim'
             wind_ref = 'MEANINF'
+
+        case_names = [self.QBLADE_namingOut + f'_{idx}' for idx in range(cases)]
+        self._register_qblade_cases(case_names)
         
         for idx in range(cases):
             i_qb_vt[module][wind_ref]          = float(qb_vt[module][wind_ref][idx])
@@ -1870,6 +2518,7 @@ class QBLADELoadCases(ExplicitComponent):
             if qb_vt['QBladeOcean']['override_wave']:
                 i_qb_vt['QBladeOcean']['SIGHEIGHT']    = float(qb_vt['QBladeOcean']['SIGHEIGHT'][idx])
                 i_qb_vt['QBladeOcean']['PEAKPERIOD']   = float(qb_vt['QBladeOcean']['PEAKPERIOD'][idx])
+                i_qb_vt['QBladeOcean']['DIRMEAN']   = float(qb_vt['QBladeOcean']['DIRMEAN'][idx])
             
             if qb_vt['QSim']['WNDTYPE'] == 1:
                 i_qb_vt['QTurbSim']['RandSeed1'] = int(qb_vt['QTurbSim']['RandSeed1'][idx])
@@ -1880,15 +2529,15 @@ class QBLADELoadCases(ExplicitComponent):
             writer.modopt = modopt
             writer.qb_vt = i_qb_vt
             writer.QBLADE_runDirectory  = self.QBLADE_runDirectory
-            writer.QBLADE_namingOut     = self.QBLADE_namingOut + QBLADE_namingOut_appendix
+            writer.QBLADE_namingOut     = case_names[idx]
 
             if idx == (cases-1) and modopt['General']['qblade_configuration']['store_turbines']:
                 self.qb_vt_stored = i_qb_vt
-                self.QBLADE_namingOut_stored = self.QBLADE_namingOut + QBLADE_namingOut_appendix
+                self.QBLADE_namingOut_stored = case_names[idx]
 
             writer.execute()
 
-    def write_QBLADE_DLCGenerator(self, qb_vt, inputs, discrete_inputs,case_list,case_name):
+    def write_QBLADE_DLCGenerator(self, qb_vt, inputs, discrete_inputs,case_list,case_name,idling):
         modopt = self.options['modeling_options']
         writer = InputWriter_QBlade()
         
@@ -1917,9 +2566,16 @@ class QBLADELoadCases(ExplicitComponent):
             i_qb_vt['QSim']['INITIAL_YAW']     = case_list[idx][('QSim', 'INITIAL_YAW')]
             # i_qb_vt['QSim']['INITIAL_AZIMUTH'] = 0
 
+            # The writer edits these entries, so start every case from the original values
+            i_qb_vt['Turbine']             = dict(qb_vt['Turbine'])
+            i_qb_vt['QSim']['PRESCRIBETYPE'] = qb_vt['QSim']['PRESCRIBETYPE']
+            i_qb_vt['QSim']['IDLING']      = idling[idx]
+            if idling[idx]:
+                i_qb_vt['Turbine']['CONTROLLERTYPE'] = 0
+
             i_qb_vt['QBladeOcean']['SIGHEIGHT']    = case_list[idx][('QBladeOcean', 'SIGHEIGHT')]
             i_qb_vt['QBladeOcean']['PEAKPERIOD']   = case_list[idx][('QBladeOcean', 'PEAKPERIOD')]
-            # i_qb_vt['QBladeOcean']['DIRMEAN']      = case_list[idx][('QBladeOcean', 'DIRMEAN')]
+            i_qb_vt['QBladeOcean']['DIRMEAN']      = case_list[idx][('QBladeOcean', 'DIRMEAN')]
             # i_qb_vt['QBladeOcean']['GAMMA']        = case_list[idx][('QBladeOcean', 'GAMMA')]
             i_qb_vt['QBladeOcean']['RANDSEED']     = case_list[idx][('QBladeOcean', 'RANDSEED')] % 65535 # 65535 is the maximum rand seed QBladeOcean allows
 
@@ -1983,8 +2639,9 @@ class QBLADELoadCases(ExplicitComponent):
                 qb_vt['QTurbSim'][key] = modeling_options['QBlade']['QTurbSim'][key]
         return qb_vt
 
-    def post_process(self, dlc_generator, inputs, discrete_inputs, outputs, discrete_outputs):
+    def post_process(self, summary_stats, extreme_table, DELs, damage, chan_time, inputs, outputs, discrete_inputs, dlc_generator, discrete_outputs):
         # leaning heavily on equivalent funtion in "openmdao_openfast.py"
+        # TODO do the post-processing acutally for DLCs and not only idealized cases
         modopt = self.options['modeling_options']
         
         failed_sim_ids = self.get_failed_sim_ids()
@@ -1992,349 +2649,820 @@ class QBLADELoadCases(ExplicitComponent):
             outputs['qblade_failed'] = 2
         else:
             outputs['qblade_failed'] = 0
+
+        uls_summary_stats, uls_extreme_table = self._prepare_uls_results(summary_stats, extreme_table, dlc_generator, failed_sim_ids)
         
         if not self.qb_vt['Turbine']['NOSTRUCTURE']:
             if self.options['modeling_options']['flags']['blade']:
-                self.get_blade_loading(inputs, outputs)
+                outputs = self.get_blade_loading(summary_stats, extreme_table, inputs, outputs)
+                outputs = self.get_rotor_loading(summary_stats, outputs)
             if self.options['modeling_options']['flags']['tower']:
-                self.get_tower_loading(inputs, outputs)
+                outputs = self.get_tower_loading(uls_summary_stats, uls_extreme_table, inputs, outputs)
             if modopt['flags']['monopile']:
+                # No try/except: zero loads would silently satisfy every strength constraint.
+                outputs = self.get_monopile_loading(uls_summary_stats, uls_extreme_table, inputs, outputs)
+
+            if modopt['flags']['mooring']:
                 try:
-                    self.get_monopile_loading(inputs, outputs)
+                    outputs = self.get_mooring_loading(uls_summary_stats, inputs, outputs, modopt)
+
+                    if self.mooring_fatigue_active:
+                        outputs = self.get_mooring_fatigue_load_sum(summary_stats, chan_time, outputs, dlc_generator, failed_sim_ids)
+
+                    outputs = self._update_mooring_constraints(inputs, outputs)
+
                 except Exception as e:
-                    logger.error(f"[MONOPILE LOADING] Error in get_monopile_loading: {e}", exc_info=True)
-                    return outputs
+                    logger.error(f"[MOORING LOADING] Error in mooring post-processing: {e}", exc_info=True)
+                    raise
+
 
             # AEP calculation is not very robust when various simulations in an iteration fail. to avoid crashing a full optimization, we wrap it in a try/except block
             try:
-                self.calculate_AEP(dlc_generator, discrete_inputs, outputs, failed_sim_ids)
+                outputs = self.calculate_AEP(summary_stats, inputs, outputs, discrete_inputs, dlc_generator, failed_sim_ids)
             except IndexError as ie:
                 logger.warning(f"[AEP] IndexError in calculate_AEP: {ie}. Skipping AEP calculation this iteration.")
             except Exception as e:
                 logger.error(f"[AEP] Unexpected error in calculate_AEP: {e}", exc_info=True)
 
-            try:
-                self.get_weighted_DELs(dlc_generator, inputs, discrete_inputs, outputs, failed_sim_ids)
-            except Exception as e:
-                logger.error(f"[WEIGHTED DELS] Unexpected error in get_weighted_DELs: {e}", exc_info=True)
+            outputs = self.get_weighted_DELs(DELs, damage, discrete_inputs, outputs, dlc_generator, failed_sim_ids)
             
-            try:
-                self.get_control_measures(inputs, outputs)
-            except Exception as e:
-                logger.error(f"[CONTROL MEASURES] Unexpected error in get_control_measures: {e}", exc_info=True)
+            outputs = self.get_control_measures(summary_stats, chan_time, inputs, outputs)
 
             if modopt['flags']['floating']: # TODO: or (modopt['QBlade']['from_qblade'] and self.qb_vt['Fst']['CompMooring']>0):
-                self.get_floating_measures(inputs, outputs)
+                outputs = self.get_floating_measures(summary_stats, chan_time, inputs, outputs)
             
             # Save Data
             if modopt['General']['qblade_configuration']['save_timeseries']:
-                self.save_timeseries(dlc_generator, failed_sim_ids)
+                self.save_timeseries(chan_time, dlc_generator, failed_sim_ids)
 
             if modopt['General']['qblade_configuration']['save_iterations']:
-                self.save_iterations(discrete_outputs)
+                self.save_iterations(summary_stats,DELs,discrete_outputs)
 
             if modopt['General']['qblade_configuration']['store_turbines']:
                 self.store_turbines()
+
+            # Populate tower fatigue discrete metadata.
+            # Guarded by TowerFatigue.flag AND save_timeseries — the .p files must
+            # already exist before this block records their paths.
+            if (self.support_fatigue_active
+                    and modopt['General']['qblade_configuration']['save_timeseries']):
+
+                ts_dir = os.path.join(
+                    self.QBLADE_runDirectory,
+                    'iteration_' + str(self.qb_inumber),
+                    'timeseries',
+                )
+
+                if dlc_generator is None:
+                    raise ValueError("TowerFatigue requires DLCGenerator Custom cases.")
+                self._select_dlc_cases(dlc_generator)
+
+                _fatigue_ids = [
+                    case_id for case_id in self._fatigue_case_ids
+                    if float(dlc_generator.cases[case_id].probability) > 0.0
+                ]
+                if not _fatigue_ids:
+                    raise ValueError("TowerFatigue requires at least one Custom DLC with positive probability.")
+
+                _failed_set = set(int(case_id) for case_id in (failed_sim_ids or []))
+                _failed_fatigue = [case_id for case_id in _fatigue_ids if case_id in _failed_set]
+                if _failed_fatigue:
+                    raise RuntimeError(f"Cannot calculate tower fatigue because positive-probability Custom cases failed: {_failed_fatigue}")
+
+                _qblade_case_names = tuple(self._qblade_case_name_to_id)
+                _case_names = [_qblade_case_names[case_id] for case_id in _fatigue_ids]
+                _case_prob = [float(dlc_generator.cases[case_id].probability) for case_id in _fatigue_ids]
+                _case_files = [name + '.parquet' for name in _case_names]
+
+                _missing_files = [file_name for file_name in _case_files if not os.path.isfile(os.path.join(ts_dir, file_name))]
+                if _missing_files:
+                    raise RuntimeError(f"Tower fatigue time-series files are missing: {_missing_files}")
+
+                if not (len(_case_names) == len(_case_prob) == len(_case_files)):
+                    raise RuntimeError(
+                        "Tower fatigue metadata length mismatch: "
+                        f"names={len(_case_names)}, prob={len(_case_prob)}, "
+                        f"files={len(_case_files)}."
+                    )
+                if any(not np.isfinite(_p) or _p < 0.0 for _p in _case_prob):
+                    raise ValueError(
+                        "Tower fatigue case probabilities must be finite and non-negative."
+                    )
+                if np.sum(_case_prob) <= 0.0:
+                    raise ValueError(
+                        "TowerFatigue is active, but the sum of tower fatigue case probabilities "
+                        "is zero. At least one Custom QBlade case must have a positive "
+                        "probability; otherwise fatigue_damage and constr_fatigue would be "
+                        "incorrectly returned as zero."
+                    )
+
+                discrete_outputs['tower_fatigue_ts_dir']          = ts_dir
+                discrete_outputs['tower_fatigue_case_names']      = tuple(_case_names)
+                discrete_outputs['tower_fatigue_case_probability'] = tuple(_case_prob)
+                discrete_outputs['tower_fatigue_case_files']      = tuple(_case_files)
+                if self.tower_fatigue_active:
+                    discrete_outputs['tower_fatigue_load_channels'] = tuple(
+                        self._build_qblade_tower_fatigue_load_channels()
+                    )
+                if self.monopile_fatigue_active:
+                    discrete_outputs['monopile_fatigue_load_channels'] = tuple(
+                        self._build_qblade_monopile_fatigue_load_channels(
+                            inputs['monopile_z_full'], self._monopile_mudline_z(inputs)
+                        )
+                    )
+
+            # Fixed-load outer-loop: capture outputs so they can be returned frozen on
+            # subsequent optimizer evaluations.  This runs unconditionally when
+            # freeze_loads is True so that the snapshot is always current.
+            if modopt['QBlade']['freeze_loads']:
+                self._frozen_outputs = {name: np.copy(outputs[name]) for name in outputs}
+                if self.support_fatigue_active:
+                    _tf_keys = (
+                        "tower_fatigue_ts_dir",
+                        "tower_fatigue_case_names",
+                        "tower_fatigue_case_probability",
+                        "tower_fatigue_case_files",
+                        "tower_fatigue_load_channels",
+                        "monopile_fatigue_load_channels",
+                    )
+                    self._frozen_tower_fatigue_metadata = {
+                        k: copy.deepcopy(discrete_outputs[k]) for k in _tf_keys
+                    }
+                freeze_save_dir = os.path.join(self.QBLADE_runDirectory,
+                                               'iteration_' + str(self.qb_inumber))
+                os.makedirs(freeze_save_dir, exist_ok=True)
+                frozen_loads_path = os.path.join(freeze_save_dir, 'frozen_loads.p')
+                with open(frozen_loads_path, 'wb') as _f:
+                    pickle.dump(self._frozen_outputs, _f)
+                print(f"[QBLADELoadCases] Frozen loads saved to {frozen_loads_path}")
         else:
-            logger.warning("NOSTRUCTURE is set to True, skipping post-processing steps that depend on structural outputs")
+            outputs = self.calculate_AEP(summary_stats, inputs, outputs, discrete_inputs, dlc_generator, failed_sim_ids)
 
-    def get_weighted_DELs(self, dlc_generator, inputs, discrete_inputs, outputs, failed_sim_ids):
+    def _result_case_row_map(self, result_table, n_cases, failed_sim_ids, table_name):
+        """Map global QBlade case IDs to row positions in a pCrunch result table."""
+        if result_table is None:
+            raise RuntimeError(f"{table_name} is None")
+
+        if not self._qblade_case_name_to_id:
+            raise RuntimeError(f"{table_name} cannot be mapped without registered QBlade case names.")
+
+        # Table rows may be reordered independently of the wrapper time series.
+        # A matching row count or RangeIndex does not establish case identity.
+        # Unknown labels must fail, never fall back to a positional association.
+        result_case_ids = [self._qblade_case_id(label) for label in result_table.index]
+
+        if len(set(result_case_ids)) != len(result_case_ids):
+            raise RuntimeError(f"{table_name} contains duplicated QBlade case IDs: {result_case_ids}")
+        invalid = [case_id for case_id in result_case_ids if case_id < 0 or case_id >= n_cases]
+        if invalid:
+            raise RuntimeError(f"{table_name} contains case IDs outside [0, {n_cases - 1}]: {invalid}")
+
+        failed_set = set(int(case_id) for case_id in (failed_sim_ids or []))
+        returned_failed = sorted(failed_set.intersection(result_case_ids))
+        if returned_failed:
+            raise RuntimeError(f"{table_name} contains results for cases marked failed: {returned_failed}.")
+
+        return {
+            case_id: row_position
+            for row_position, case_id in enumerate(result_case_ids)
+        }
+
+    def get_weighted_DELs(self, DELs, damage, discrete_inputs, outputs, dlc_generator, failed_sim_ids):
         modopt = self.options['modeling_options']
-        fatigue_dlc_operation = ['1.2', '3.1', '4.1']
-        fatigue_dlc_parked = ['6.4']
-        fatigue_dlc_fault = ['2.4', '7.2']
-        fatigue_dlcs = fatigue_dlc_operation + fatigue_dlc_parked + fatigue_dlc_fault
 
-        # See if we have fatigue DLCs
-        U = np.zeros(dlc_generator.n_cases)
-        ifat = []
-        iop = []
-        inonop = []
-        ifault = []
-        for k in range(dlc_generator.n_cases):
-            U[k] = dlc_generator.cases[k].URef
-            
-            if str(dlc_generator.cases[k].label) in fatigue_dlcs:
-                ifat.append( k )
-                if str(dlc_generator.cases[k].label) in fatigue_dlc_operation:
-                    iop.append( k )
-                elif str(dlc_generator.cases[k].label) in fatigue_dlc_parked:
-                    inonop.append( k )
-                elif str(dlc_generator.cases[k].label) in fatigue_dlc_fault:
-                    ifault.append( k )
+        custom_ids = [i for i, case in enumerate(dlc_generator.cases) if case.label == 'Custom'] if dlc_generator is not None else []
 
-        # If fatigue DLCs are present, then limit analysis to those only
-        if len(ifat) > 0:
-            U = U[ifat]
+        if dlc_generator is None:
+            if not DELs.index.equals(damage.index):
+                raise RuntimeError("DEL and damage tables do not have the same QBlade case index.")
+            legacy_U = self.qb_vt['QTurbSim']['URef'] if self.qb_vt['QSim']['WNDTYPE'] == 1 else self.qb_vt['QSim']['MEANINF']
+            case_to_row = self._result_case_row_map(DELs, len(legacy_U), failed_sim_ids, "DEL table")
+            legacy_U = np.asarray([legacy_U[case_id] for case_id in case_to_row], dtype=float)
 
-        # Get wind distribution probabilities, make sure they are normalized
-        self.cruncher.set_probability_turbine_class(U, discrete_inputs['turbine_class'], idx=ifat)
+        # ============================================================
+        # CASE 1: Custom DLCs are present
+        #
+        # Use the explicit case-level probabilities associated with the
+        # Custom lifetime population. Do not reconstruct them from URef
+        # and do not renormalize them.
+        # ============================================================
+        if custom_ids:
+            case_prob_all = np.asarray([dlc_generator.cases[i].probability for i in custom_ids], dtype=float)
 
-        # Scale all DELs and damage by probability and collapse over the various DLCs (inner dot product)
-        dels_total, damage_total = self.cruncher.compute_total_fatigue(lifetime=inputs['lifetime'],
-                                                                       idx=iop, idx_park=inonop, idx_fault=ifault, n_fault=10)
-        
-        dels_total = dels_total.loc['Weighted']
-        damage_total = damage_total.loc['Weighted']
+            if not np.all(np.isfinite(case_prob_all)) or np.any(case_prob_all < 0.0):
+                raise RuntimeError("Custom DLC case probabilities must be finite and non-negative.")
+
+            prob_sum = np.sum(case_prob_all)
+
+            if prob_sum <= 0.0:
+                raise RuntimeError("Custom DLC case probabilities must have a positive sum before fatigue weighting.")
+
+            if abs(prob_sum - 1.0) > 1.e-3:
+                logger.warning(f"WARNING: Custom DLC case probabilities sum to {prob_sum:.6f}, not 1.0. Fatigue DEL/damage weighting will use the provided probability mass without normalization.")
+
+            failed_sim_ids = failed_sim_ids or []
+
+            if len(DELs) != len(damage):
+                raise RuntimeError(f"DEL/damage row mismatch: DELs={len(DELs)}, damage={len(damage)}")
+
+            if not DELs.index.equals(damage.index):
+                raise RuntimeError("DEL and damage tables do not have the same QBlade case index.")
+
+            case_to_row = self._result_case_row_map(DELs, dlc_generator.n_cases, failed_sim_ids, "DEL table")
+
+            missing_positive_custom = [case_id for case_id in custom_ids if float(dlc_generator.cases[case_id].probability) > 0.0 and case_id not in case_to_row]
+
+            if missing_positive_custom:
+                logger.warning(f"Skipping failed/missing positive-probability Custom cases: {missing_positive_custom}.")
+
+            # Custom cases with probability == 0 do not contribute to
+            # fatigue and therefore do not need to enter the aggregation.
+            active_ids = [case_id for case_id in custom_ids if case_id in case_to_row and float(dlc_generator.cases[case_id].probability) > 0.0]
+
+            if not active_ids:
+                raise RuntimeError("No positive-probability Custom DLC cases are available for fatigue weighting.")
+
+            active_rows = [case_to_row[case_id] for case_id in active_ids]
+
+            DELs = DELs.iloc[active_rows].copy().reset_index(drop=True)
+            damage = damage.iloc[active_rows].copy().reset_index(drop=True)
+
+            # Preserve exactly the Custom joint-state probabilities.
+            ws_prob = np.asarray([dlc_generator.cases[case_id].probability for case_id in active_ids], dtype=float)
+
+        # ============================================================
+        # CASE 2: DLCGenerator is active, but there are NO Custom DLCs
+        #
+        # Preserve the dev-tst benchmark policy:
+        #
+        # - if DLC 1.2 / 6.4 / 7.2 are present, use only those;
+        # - otherwise use all generated DLC cases;
+        # - use one URef for every actual generated case;
+        # - calculate Weibull weights and normalize them.
+        #
+        # The only change with respect to the historical benchmark is
+        # that pCrunch rows are selected using explicit case identity,
+        # rather than assuming row number == global DLC case ID.
+        # ============================================================
+        elif dlc_generator is not None:
+            failed_sim_ids = failed_sim_ids or []
+
+            if len(DELs) != len(damage):
+                raise RuntimeError(f"DEL/damage row mismatch: DELs={len(DELs)}, damage={len(damage)}")
+
+            if not DELs.index.equals(damage.index):
+                raise RuntimeError("DEL and damage tables do not have the same QBlade case index.")
+
+            case_to_row = self._result_case_row_map(DELs, dlc_generator.n_cases, failed_sim_ids, "DEL table")
+
+            # Same standard fatigue-DLC selection used by dev-tst.
+            standard_fatigue_ids = [i for i, case in enumerate(dlc_generator.cases) if case.label in ['1.2', '6.4', '7.2']]
+
+            if standard_fatigue_ids:
+                selected_ids = standard_fatigue_ids
+            else:
+                selected_ids = list(range(dlc_generator.n_cases))
+
+            # Only successfully returned pCrunch cases can be included.
+            active_ids = [case_id for case_id in selected_ids if case_id in case_to_row]
+
+            if not active_ids:
+                raise RuntimeError("No successful DLC cases are available for DEL/damage weighting.")
+
+            active_rows = [case_to_row[case_id] for case_id in active_ids]
+
+            DELs = DELs.iloc[active_rows].copy().reset_index(drop=True)
+            damage = damage.iloc[active_rows].copy().reset_index(drop=True)
+
+            # One URef for every actual generated DLC case.
+            # Repeated seeds therefore give repeated URef entries,
+            # reproducing the historical dev-tst behaviour.
+            U = np.asarray([dlc_generator.cases[case_id].URef for case_id in active_ids], dtype=float)
+
+            logger.warning("WARNING: No Custom DLC probabilities are available. Fatigue DEL/damage weighting is using Weibull wind-speed probabilities following the dev-tst policy.")
+
+            ws_prob = self._wind_speed_pdf(U, discrete_inputs['turbine_class'])
+            prob_sum = np.sum(ws_prob)
+
+            if len(ws_prob) == 0 or not np.all(np.isfinite(ws_prob)) or prob_sum <= 0.0:
+                raise RuntimeError("Invalid Weibull probabilities for DEL/damage weighting.")
+
+            ws_prob /= prob_sum
+
+        # ============================================================
+        # CASE 3: no DLCGenerator, TurbSim wind
+        #
+        # Preserve the previous QBtoWEIS behaviour:
+        # use QTurbSim.URef and remove failed simulations from U.
+        # ============================================================
+        elif self.qb_vt['QSim']['WNDTYPE'] == 1:
+            U = legacy_U
+
+            logger.warning("WARNING: Fatigue DEL/damage weighting is falling back to Weibull wind-speed probabilities because DLCGenerator is not active.")
+
+            ws_prob = self._wind_speed_pdf(U, discrete_inputs['turbine_class'])
+            prob_sum = np.sum(ws_prob)
+
+            if len(ws_prob) == 0 or not np.all(np.isfinite(ws_prob)) or prob_sum <= 0.0:
+                raise RuntimeError("Invalid Weibull probabilities for DEL/damage weighting.")
+
+            ws_prob /= prob_sum
+
+        # ============================================================
+        # CASE 4: no DLCGenerator and non-TurbSim wind
+        #
+        # Preserve the previous QBtoWEIS behaviour:
+        # use QSim.MEANINF.
+        # ============================================================
+        else:
+            U = legacy_U
+
+            logger.warning("WARNING: Fatigue DEL/damage weighting is falling back to Weibull wind-speed probabilities because DLCGenerator is not active.")
+
+            ws_prob = self._wind_speed_pdf(U, discrete_inputs['turbine_class'])
+            prob_sum = np.sum(ws_prob)
+
+            if len(ws_prob) == 0 or not np.all(np.isfinite(ws_prob)) or prob_sum <= 0.0:
+                raise RuntimeError("Invalid Weibull probabilities for DEL/damage weighting.")
+
+            ws_prob /= prob_sum
+
+        # ============================================================
+        # COMMON WEIGHTING
+        # ============================================================
+        DELs = DELs.reset_index(drop=True)
+        damage = damage.reset_index(drop=True)
+        ws_prob = np.asarray(ws_prob, dtype=float)
+
+        if len(DELs) != len(ws_prob) or len(damage) != len(ws_prob):
+            raise RuntimeError(f"Fatigue weighting length mismatch after case filtering: DELs={len(DELs)}, damage={len(damage)}, probabilities={len(ws_prob)}")
+
+        # Scale all DELs and damage by probability and collapse over
+        # the various DLCs. Also work around NaNs.
+        DELs = DELs.fillna(0.0).multiply(ws_prob, axis=0).sum()
+        damage = damage.fillna(0.0).multiply(ws_prob, axis=0).sum()
 
         # Standard DELs for blade root and tower base
-        outputs['DEL_RootMyb'] = np.max([dels_total[f'Y_b RootBend. Mom. BLD_{k+1}'] for k in range(self.n_blades)])
-        outputs['DEL_TwrBsMyt'] = dels_total['TwrBsM']
-        outputs['DEL_XtbMom'] = dels_total['XtbMom']
-        outputs['DEL_YtbMom'] = dels_total['YtbMom']
-        outputs['DEL_ZtbMom'] = dels_total['ZtbMom']
-        outputs['DEL_TwrBsMyt_ratio'] = dels_total['TwrBsM']/self.options['opt_options']['constraints']['control']['DEL_TwrBsMyt']['max']
+        outputs['DEL_RootMyb'] = np.max([DELs[f'Y_b RootBend. Mom. BLD_{k+1}'] for k in range(self.n_blades)])
+        outputs['DEL_RootMxb'] = np.max([DELs[f'X_b RootBend. Mom. BLD_{k+1}'] for k in range(self.n_blades)])
+        outputs['DEL_RootMzb'] = np.max([DELs[f'Z_b RootBend. Mom. BLD_{k+1}'] for k in range(self.n_blades)])
+        outputs['DEL_TwrBsMyt'] = DELs['TwrBsM']
+        outputs['DEL_XtbMom'] = DELs['XtbMom']
+        outputs['DEL_YtbMom'] = DELs['YtbMom']
+        outputs['DEL_ZtbMom'] = DELs['ZtbMom']
+        outputs['DEL_TwrBsMyt_ratio'] = DELs['TwrBsM'] / self.options['opt_options']['constraints']['control']['DEL_TwrBsMyt']['max']
 
-        # Compute total fatigue damage in spar caps at blade root and trailing edge at max chord location
+        # Compute total fatigue damage in spar caps at blade root and
+        # trailing edge at maximum chord location.
         if not modopt['QBlade']['from_qblade']:
-            for k in range(1,self.n_blades+1):
-                for u in ['U','L']:
-                    damage_total[f'BladeRootSpar{u}_Axial{k}'] = (damage_total[f'RootSpar{u}_Fzb{k}'] +
-                                                        damage_total[f'RootSpar{u}_Mxb{k}'] +
-                                                        damage_total[f'RootSpar{u}_Myb{k}'])
-                    damage_total[f'BladeMaxcTE{u}_Axial{k}'] = (damage_total[f'Spn2te{u}_FLzb{k}'] +
-                                                        damage_total[f'Spn2te{u}_MLxb{k}'] +
-                                                        damage_total[f'Spn2te{u}_MLyb{k}'])
+            for k in range(1, self.n_blades + 1):
+                for u in ['U', 'L']:
+                    damage[f'BladeRootSpar{u}_Axial{k}'] = damage[f'RootSpar{u}_Fzb{k}'] + damage[f'RootSpar{u}_Mxb{k}'] + damage[f'RootSpar{u}_Myb{k}']
+                    damage[f'BladeMaxcTE{u}_Axial{k}'] = damage[f'Spn2te{u}_FLzb{k}'] + damage[f'Spn2te{u}_MLxb{k}'] + damage[f'Spn2te{u}_MLyb{k}']
 
-            # Compute total fatigue damage in low speed shaft, tower base, monopile base
-            # (Really these channel components should be added to togther to compute stress before rainflow counting,
-            # but haven't figured out how to do that via 'calculate_channel' in streaming mode in pcrunch)
-            damage_total['LSSAxial'] = damage_total['LSShftAxFxa'] + damage_total['LSShftAxMyza']
-            damage_total['LSSShear'] = damage_total['LSShftAxFyza'] + damage_total['LSShftAxMxa']
-            damage_total['TowerBaseAxial'] = damage_total['TwrBsAxForZt'] + damage_total['TwrBsAxMomXYt']
-            damage_total['TowerBaseShear'] = damage_total['TwrBsAxForXYt'] + damage_total['TwrBsAxMomZt']
-            if modopt['flags']['monopile']:
-                damage_total['MonopileBaseAxial'] = damage_total['M1N1AxForKZe'] + damage_total['M1N1AxMomKXYe']
-                damage_total['MonopileBaseShear'] = damage_total['M1N1AxForKXYe'] + damage_total['M1N1AxMomKZe']
-            else:
-                damage_total['MonopileBaseAxial'] = damage_total['MonopileBaseShear'] = 0.0
-            
+            # Compute total fatigue damage in low speed shaft,
+            # tower base and monopile base.
+            damage['LSSAxial'] = 0.0
+            damage['LSSShear'] = 0.0
+            damage['TowerBaseAxial'] = 0.0
+            damage['TowerBaseShear'] = 0.0
+            damage['MonopileBaseAxial'] = 0.0
+            damage['MonopileBaseShear'] = 0.0
+
+            for s in ['Ax', 'Sh']:
+                sstr = 'Axial' if s == 'Ax' else 'Shear'
+                for ik, k in enumerate(['F', 'M']):
+                    for ix, x in enumerate(['x', 'yz']):
+                        damage[f'LSS{sstr}'] += damage[f'LSShft{s}{k}{x}a']
+
+            for s in ['Ax', 'Sh']:
+                sstr = 'Axial' if s == 'Ax' else 'Shear'
+                for ik, k in enumerate(['For', 'Mom']):
+                    for ix, x in enumerate(['Z', 'XY']):
+                        damage[f'TowerBase{sstr}'] += damage[f'TwrBs{s}{k}{x}t']
+                        if modopt['flags']['monopile'] and modopt['QBlade']['flag']:
+                            damage[f'MonopileBase{sstr}'] += damage[f'M1N1{s}{k}K{x}e']
+
             # Assemble damages
-            outputs['damage_blade_root_sparU'] = np.max([damage_total[f'BladeRootSparU_Axial{k+1}'] for k in range(self.n_blades)])
-            outputs['damage_blade_root_sparL'] = np.max([damage_total[f'BladeRootSparL_Axial{k+1}'] for k in range(self.n_blades)])
-            outputs['damage_blade_maxc_teU'] = np.max([damage_total[f'BladeMaxcTEU_Axial{k+1}'] for k in range(self.n_blades)])
-            outputs['damage_blade_maxc_teL'] = np.max([damage_total[f'BladeMaxcTEL_Axial{k+1}'] for k in range(self.n_blades)])
-            outputs['damage_lss'] = np.sqrt( damage_total['LSSAxial']**2 + damage_total['LSSShear']**2 )
-            outputs['damage_tower_base'] = np.sqrt( damage_total['TowerBaseAxial']**2 + damage_total['TowerBaseShear']**2 )
-            outputs['damage_monopile_base'] = np.sqrt( damage_total['MonopileBaseAxial']**2 + damage_total['MonopileBaseShear']**2 )
+            outputs['damage_blade_root_sparU'] = np.max([damage[f'BladeRootSparU_Axial{k+1}'] for k in range(self.n_blades)])
+            outputs['damage_blade_root_sparL'] = np.max([damage[f'BladeRootSparL_Axial{k+1}'] for k in range(self.n_blades)])
+            outputs['damage_blade_maxc_teU'] = np.max([damage[f'BladeMaxcTEU_Axial{k+1}'] for k in range(self.n_blades)])
+            outputs['damage_blade_maxc_teL'] = np.max([damage[f'BladeMaxcTEL_Axial{k+1}'] for k in range(self.n_blades)])
+            outputs['damage_lss'] = np.sqrt(damage['LSSAxial']**2 + damage['LSSShear']**2)
+            outputs['damage_tower_base'] = np.sqrt(damage['TowerBaseAxial']**2 + damage['TowerBaseShear']**2)
+            outputs['damage_monopile_base'] = np.sqrt(damage['MonopileBaseAxial']**2 + damage['MonopileBaseShear']**2)
 
             # Log damages
             if self.options['opt_options']['constraints']['damage']['tower_base']['log']:
                 outputs['damage_tower_base'] = np.log(outputs['damage_tower_base'])
+
+        return outputs
     
-    def calculate_AEP(self, dlc_generator, discrete_inputs, outputs, failed_sim_ids):
+    def _wind_speed_pdf(self, U, turbine_class):
+        """Wind speed probability density of the IEC turbine class (Weibull with shape parameter 2)."""
+        V_ref = {1: 50., 'I': 50., 2: 42.5, 'II': 42.5, 3: 37.5, 'III': 37.5}[turbine_class]
+        return weibull_mean(np.asarray(U, dtype=float), 2., 0.2 * V_ref)
 
-        ## Get AEP and power curve
-        # determine which dlc will be used for the powercurve calculations, allows using dlc 1.1 if specific power curve calculations were not run
-
-        if not self.qb_vt['QSim']['DLCGenerator']:
-            logger.warning('WARNING: The DLC Generator is not being used, skipping AEP calculation.')
-            return outputs
-        
-        sum_stats = self.cruncher.summary_stats
+    def calculate_AEP(self, sum_stats, inputs, outputs, discrete_inputs, dlc_generator, failed_sim_ids):
 
         modopts = self.options['modeling_options']
         DLCs = [i_dlc['DLC'] for i_dlc in modopts['DLC_driver']['DLCs']]
-        if 'AEP' in DLCs:
-            DLC_label_for_AEP = 'AEP'
-        else:
+        DLC_label_for_AEP = get_dlc_label_for_aep(DLCs)
+        if DLC_label_for_AEP is None:
             DLC_label_for_AEP = '1.1'
-            logger.warning('WARNING: DLC 1.1 is being used for AEP calculations.  Use the AEP DLC for more accurate wind modeling with constant TI.')
+            logger.warning('WARNING: No dedicated AEP-like DLC was found. Falling back to DLC 1.1 logic if matching cases exist.')
+        elif DLC_label_for_AEP != 'AEP':
+            logger.warning(f'WARNING: DLC {DLC_label_for_AEP} is being used for AEP calculations. Use the AEP DLC for more accurate wind modeling with constant TI.')
 
-        idx_pwrcrv = []
-        U = []
-        for i_case in range(dlc_generator.n_cases):
-            if dlc_generator.cases[i_case].label == DLC_label_for_AEP:
-                idx_pwrcrv.append(i_case)
-                U.append(dlc_generator.cases[i_case].URef)
+        if self.qb_vt['QSim']['DLCGenerator']:
+            idx_pwrcrv = []
+            U = []
+            for i_case in range(dlc_generator.n_cases):
+                if dlc_generator.cases[i_case].label == DLC_label_for_AEP:
+                    idx_pwrcrv.append(i_case)
+                    U.append(dlc_generator.cases[i_case].URef)
 
-        if len(U) > 0:
-            self.cruncher.set_probability_turbine_class(U, discrete_inputs['turbine_class'], idx=idx_pwrcrv)
+            if len(idx_pwrcrv) == 0 and DLC_label_for_AEP != 'Custom':
+                custom_ids = [i_case for i_case in range(dlc_generator.n_cases) if dlc_generator.cases[i_case].label == 'Custom']
+                if len(custom_ids) > 0:
+                    logger.warning('WARNING: No cases matched the selected AEP-like DLC label. Falling back to Custom DLC cases for AEP calculation.')
+                    DLC_label_for_AEP = 'Custom'
+                    idx_pwrcrv = custom_ids
+                    U = [dlc_generator.cases[i_case].URef for i_case in custom_ids]
 
-        idx_pwrcrv = np.array(idx_pwrcrv, dtype=int)
-        U = np.array(U)
+            requested_case_ids = list(idx_pwrcrv)
+            case_to_row = self._result_case_row_map(
+                sum_stats,
+                dlc_generator.n_cases,
+                failed_sim_ids,
+                "summary statistics table",
+            )
 
-        if len(failed_sim_ids) > 0:
-            mask = ~np.isin(idx_pwrcrv, failed_sim_ids)
-            idx_pwrcrv = np.arange(len(idx_pwrcrv[mask]))
-            U = U[mask]
+            # Keep original case IDs for probability lookup, but select compressed rows.
+            idx_pwrcrv = np.array(
+                [case_id for case_id in requested_case_ids if case_id in case_to_row],
+                dtype=int,
+            )
+            if len(idx_pwrcrv) == 0:
+                raise RuntimeError("No successful QBlade cases are available for AEP calculation")
 
-            print("U:", U)
-            print("idx_pwrcrv:", idx_pwrcrv)
-            print("sum_stats.shape:", sum_stats.shape)
+            row_pwrcrv = [case_to_row[case_id] for case_id in idx_pwrcrv]
+            U = np.array(
+                [dlc_generator.cases[case_id].URef for case_id in idx_pwrcrv],
+                dtype=float,
+            )
+            stats_pwrcrv = sum_stats.iloc[row_pwrcrv].copy().reset_index(drop=True)
+        
+        else:
+            U = []
+            stats_pwrcrv = sum_stats.copy()   
 
-        # Skip if we're not running with aerodynamics or controls/generator
-        if not self.qb_vt['Turbine']['CONTROLLERTYPE'] > 0:
-            return outputs
-            
-        if self.n_ws_aep > 0:
-            AEP, _ = self.cruncher.compute_aep("Gen. Elec. Power", idx=idx_pwrcrv)
+        if not self.qb_vt['Turbine']['NOSTRUCTURE']:
+            pwr_curve_vars_qb   = ['Gen. Elec. Power', 'Aero. Power Coefficient', 'Thrust Coefficient', 'Rotational Speed', 'Pitch Angle BLD_1']
+        else:
+            pwr_curve_vars_qb   = ['Aerodynamic Power', 'Power Coefficient', 'Thrust Coefficient', 'Rotational Speed', 'Pitch Angle BLD_1']
+        
+        pwr_curv_vars_of    = ["GenPwr", "RtFldCp", "RtFldCt", "RotSpeed", "BldPitch1"]
+        rename_dict = dict(zip(pwr_curve_vars_qb, pwr_curv_vars_of))
+        # output name: (channel, scaling to SI units)
+        perf_vars      = {'P': ('GenPwr', 1.e3), 'Cp': ('RtFldCp', 1.), 'Ct': ('RtFldCt', 1.), 'Omega': ('RotSpeed', 1.), 'pitch': ('BldPitch1', 1.), 'Thrust': ('Aerodynamic Thrust', 1.e3)}
+        stats_pwrcrv   = stats_pwrcrv.rename(columns=rename_dict)
+        sum_stats      = sum_stats.rename(columns=rename_dict)
+        if len(U) > 1 and self.qb_vt['Turbine']['CONTROLLERTYPE'] > 0 and self.qb_vt['QSim']['DLCGenerator']:
+            # Average the seeds of each wind speed
+            ws = np.unique(U)
+            stats_ws = stats_pwrcrv.groupby(U).mean()
+            for var_out, (var, scale) in perf_vars.items():
+                if var in stats_ws:
+                    outputs[var_out][:len(ws)] = stats_ws[var]['mean'] * scale
+                    if var_out + '_std' in outputs:
+                        outputs[var_out + '_std'][:len(ws)] = stats_ws[var]['std'] * scale
+
+            AEP = np.trapezoid(stats_ws['GenPwr']['mean'] * self._wind_speed_pdf(ws, discrete_inputs['turbine_class']), ws) * 8760.
             outputs['AEP'] = AEP
 
-            n_seeds_AEP = 0
-            if len(idx_pwrcrv) > 0:
-                sum_stats = sum_stats.iloc[idx_pwrcrv]
-                outputs['V'] = np.unique(U)
-                n_seeds_AEP = int(len(U) / len(np.unique(U)))
-            else:
-                outputs['V'] = dlc_generator.cases[0].URef
-                logger.warning('WARNING: QBlade is not run using DLC AEP, 1.1, or 1.2. AEP cannot be estimated well. Using average power instead.')
+            if DLC_label_for_AEP == 'Custom':
+                case_prob = np.array([dlc_generator.cases[i_case].probability for i_case in idx_pwrcrv], dtype=float)
+                case_power = np.array(stats_pwrcrv['GenPwr']['mean'], dtype=float)
+                valid_mask = np.isfinite(case_prob) & np.isfinite(case_power) & (case_prob > 0.0)
 
-            if len(U) == 1:
+                if np.any(~valid_mask):
+                    logger.warning(f'WARNING: Ignoring {np.count_nonzero(~valid_mask)} Custom AEP cases with invalid probability or power statistics.')
+                    case_prob = case_prob[valid_mask]
+                    case_power = case_power[valid_mask]
+
+                active_prob_sum = np.sum(case_prob)
+                if len(case_prob) == 0 or active_prob_sum <= 0.0:
+                    logger.warning('WARNING: Valid Custom DLC probabilities were not available for AEP. Falling back to Weibull-based AEP weighting.')
+                else:
+                    if abs(active_prob_sum - 1.0) > 1.e-3:
+                        logger.warning(f'WARNING: Active Custom AEP probabilities sum to {active_prob_sum:.6f}. Only using the active probability mass for AEP calculation.')
+                    #case_prob /= active_prob_sum
+                    outputs['AEP'] = np.sum(case_power * case_prob) * 24.0 * 365.0
+        else:
+            # If DLC 1.1 was run
+            if len(stats_pwrcrv['RtFldCp']['mean']) == 1: 
+                outputs['Cp'] = stats_pwrcrv['RtFldCp']['mean']
+                outputs['Ct'] = stats_pwrcrv['RtFldCt']['mean']
+                outputs['Omega'] = stats_pwrcrv['RotSpeed']['mean']
+                outputs['pitch'] = stats_pwrcrv['BldPitch1']['mean']
+                if self.qb_vt['Turbine']['CONTROLLERTYPE'] > 0:
+                    outputs['AEP'] = stats_pwrcrv['GenPwr']['mean']
+                    outputs['P'] = stats_pwrcrv['GenPwr']['mean'].iloc[0] * 1.e3
                 logger.warning('WARNING: QBlade is run at a single wind speed. AEP cannot be estimated. Using average power instead.')
-                
-            # Calculate AEP and Performance Data
-            # Average across turbulent seeds for each wind speed
-            def avg_seeds(vec):
-                vec = np.asarray(vec)
-                if n_seeds_AEP > 1:
-                    return np.array([(vec[i] + vec[i+1]) / n_seeds_AEP for i in range(0, len(vec), n_seeds_AEP)])
-                else:
-                    return vec
-            outputs['Cp'] = avg_seeds(sum_stats['Aero. Power Coefficient']['mean'])
-            outputs['Ct'] = avg_seeds(sum_stats['Thrust Coefficient']['mean'])
-            outputs['Omega'] = avg_seeds(sum_stats['Rotational Speed']['mean'])
-            outputs['Omega_std'] = avg_seeds(sum_stats['Rotational Speed']['std'])
-            outputs['pitch'] = avg_seeds(sum_stats['Pitch Angle BLD_1']['mean'])
-            outputs['pitch_std'] = avg_seeds(sum_stats['Pitch Angle BLD_1']['std'])
-            outputs['Thrust'] = avg_seeds(sum_stats['Aerodynamic Thrust']['mean'])
-            outputs['Thrust_std'] = avg_seeds(sum_stats['Aerodynamic Thrust']['std'])
-            if self.qb_vt['Turbine']['CONTROLLERTYPE'] > 0:
-                outputs['P'] = avg_seeds(sum_stats['Gen. Elec. Power']['mean'])
-                outputs['P_std'] = avg_seeds(sum_stats['Gen. Elec. Power']['std'])               
-
-                
-    def get_blade_loading(self, inputs, outputs):
-            """
-            Find the spanwise loading along the blade span.
-
-            Parameters
-            ----------
-            sum_stats : pd.DataFrame
-            extreme_table : dict
-            """
-            sum_stats = self.cruncher.summary_stats
-            extreme_table = self.cruncher.extremes
+            else:
+                outputs['Cp'] = sum_stats['RtFldCp']['mean'].mean()
+                outputs['Ct'] = sum_stats['RtFldCt']['mean'].mean()
+                outputs['Omega'] = sum_stats['RotSpeed']['mean'].mean()
+                outputs['pitch'] = sum_stats['BldPitch1']['mean'].mean()
+                if self.qb_vt['Turbine']['CONTROLLERTYPE'] > 0:
+                    outputs['AEP'] = sum_stats['GenPwr']['mean'].mean()
+                    outputs['P'] = sum_stats['GenPwr']['mean'].iloc[0] * 1.e3
+                logger.warning('WARNING: QBlade is not run using DLC AEP, 1.1, or 1.2. AEP cannot be estimated. Using average power instead.')
         
-            # Determine maximum deflection magnitudes
-            if self.n_blades == 2:
-                defl_mag = [max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_1']['max']), max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_2']['max'])]
-            else:
-                defl_mag = [max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_1']['max']), max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_2']['max']), max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_3']['max'])]
-            # Get the maximum out of plane blade deflection
-            outputs["max_TipDxc"] = np.max(defl_mag)
+        if len(U) > 0:
+            outputs['V'][:len(np.unique(U))] = np.unique(U)
+        elif len(U) == 0 and self.qb_vt['QSim']['DLCGenerator']:
+            outputs['V'] = dlc_generator.cases[0].URef
+        else:
+            outputs['V'] = sum_stats['X_g Inflow Vel. at Hub']['mean'].mean()
 
-            # Return moments around x and y and axial force along blade span at instance of largest flapwise bending moment at each node
-            My_chans = ["Y_b RootBend. Mom. BLD_", "Y_l Mom. BLD_ pos 0.100", "Y_l Mom. BLD_ pos 0.200", "Y_l Mom. BLD_ pos 0.300", "Y_l Mom. BLD_ pos 0.400", "Y_l Mom. BLD_ pos 0.500", "Y_l Mom. BLD_ pos 0.600", "Y_l Mom. BLD_ pos 0.700", "Y_l Mom. BLD_ pos 0.800", "Y_l Mom. BLD_ pos 0.900"]
-            Mx_chans = ["X_b RootBend. Mom. BLD_", "X_l Mom. BLD_ pos 0.100", "X_l Mom. BLD_ pos 0.200", "X_l Mom. BLD_ pos 0.300", "X_l Mom. BLD_ pos 0.400", "X_l Mom. BLD_ pos 0.500", "X_l Mom. BLD_ pos 0.600", "X_l Mom. BLD_ pos 0.700", "X_l Mom. BLD_ pos 0.800", "X_l Mom. BLD_ pos 0.900"]
-            Fz_chans = ["Z_b Root For. BLD_", "Z_l For. BLD_ pos 0.100", "Z_l For. BLD_ pos 0.200", "Z_l For. BLD_ pos 0.300", "Z_l For. BLD_ pos 0.400", "Z_l For. BLD_ pos 0.500", "Z_l For. BLD_ pos 0.600", "Z_l For. BLD_ pos 0.700", "Z_l For. BLD_ pos 0.800", "Z_l For. BLD_ pos 0.900"]
-                
-            Fz = []
-            Mx = []
-            My = []
-            for My_chan,Mx_chan,Fz_chan in zip(My_chans, Mx_chans, Fz_chans):
-                if self.n_blades == 2:
-                    idx_BLD = My_chan.index('BLD_')
-                    My_chan_bld1 = My_chan[:idx_BLD+4] + '1' + My_chan[idx_BLD+4:]
-                    My_chan_bld2 = My_chan[:idx_BLD+4] + '2' + My_chan[idx_BLD+4:]
-                else:
-                    idx_BLD = My_chan.index('BLD_')
-                    My_chan_bld1 = My_chan[:idx_BLD+4] + '1' + My_chan[idx_BLD+4:]
-                    My_chan_bld2 = My_chan[:idx_BLD+4] + '2' + My_chan[idx_BLD+4:]
-                    My_chan_bld3 = My_chan[:idx_BLD+4] + '3' + My_chan[idx_BLD+4:]
-                    bld_idx_max = np.argmax([max(sum_stats[My_chan_bld1]['max']), max(sum_stats[My_chan_bld2]['max']), max(sum_stats[My_chan_bld3]['max'])])
-                    # TODO what about Mz here?
-                    My_max_chan = My_chan[:idx_BLD+4] + str(bld_idx_max+1) + My_chan[idx_BLD+4:]
-                    My.append(extreme_table[My_max_chan][np.argmax(sum_stats[My_max_chan]['max'])][My_chan[:idx_BLD+4] + str(bld_idx_max+1) + My_chan[idx_BLD+4:]])
-                    Mx.append(extreme_table[My_max_chan][np.argmax(sum_stats[My_max_chan]['max'])][Mx_chan[:idx_BLD+4] + str(bld_idx_max+1) + Mx_chan[idx_BLD+4:]])
-                    Fz.append(extreme_table[My_max_chan][np.argmax(sum_stats[My_max_chan]['max'])][Fz_chan[:idx_BLD+4] + str(bld_idx_max+1) + Fz_chan[idx_BLD+4:]])
+        return outputs
+        
+    def get_mooring_loading(self, sum_stats, inputs, outputs, modopt):
+        for i in range(self.n_mooring_lines):
+            channel = f"Abs. For. MOO line{i+1} - Floater"
+
+            try:
+                outputs["Max_MoorLineTension"][i] = (np.max(sum_stats[channel]["max"]) * 1000.0)
+
+            except Exception as e:
+                print(f'[WARNING] : Could not assign mooring loading for line {i+1}. Please make sure "{channel} [N]" is exported by QBlade.')
+                print("[ERROR] ", str(e))
+                raise RuntimeError(f'Missing required mooring ULS channel "{channel}"') from e
+
+        return outputs
 
 
-            if np.any(np.isnan(Fz)):
-                logger.warning('WARNING: nans found in Fz extremes')
-                Fz[np.isnan(Fz)] = 0.0
-            if np.any(np.isnan(Mx)):
-                logger.warning('WARNING: nans found in Mx extremes')
-                Mx[np.isnan(Mx)] = 0.0
-            if np.any(np.isnan(My)):
-                logger.warning('WARNING: nans found in My extremes')
-                My[np.isnan(My)] = 0.0
+    def get_mooring_fatigue_load_sum(self, sum_stats, chan_time, outputs, dlc_generator, failed_sim_ids):
+        if dlc_generator is None:
+            raise ValueError("Mooring fatigue requires DLCGenerator fatigue cases.")
+
+        m = float(self.mooring_fatigue_options.get("tn_m", 3.0))
+
+        if m <= 0.0:
+            raise ValueError("Mooring fatigue tn_m must be positive.")
+
+        self._select_dlc_cases(dlc_generator)
+        fatigue_case_ids = [case_id for case_id in self._fatigue_case_ids if float(dlc_generator.cases[case_id].probability) > 0.0]
+
+        if not fatigue_case_ids:
+            raise ValueError("Mooring fatigue requires at least one Custom DLC with positive probability.")
+
+        failed_set = {int(case_id) for case_id in (failed_sim_ids or [])}
+        failed_fatigue_cases = [case_id for case_id in fatigue_case_ids if case_id in failed_set]
+
+        if failed_fatigue_cases:
+            logger.warning(f"Skipping failed mooring fatigue cases: {failed_fatigue_cases}.")
+            fatigue_case_ids = [case_id for case_id in fatigue_case_ids if case_id not in failed_set]
+
+        probability_sum = sum(float(dlc_generator.cases[i].probability) for i in fatigue_case_ids)
+
+        if abs(probability_sum - 1.0) > 1.0e-3:
+            logger.warning(f"Mooring fatigue Custom DLC probabilities sum to %.6f, not 1.0. The provided probability mass will be used without normalization.", probability_sum)
+
+        case_to_row = self._timeseries_case_row_map(chan_time, dlc_generator.n_cases, failed_sim_ids)
+
+        seconds_per_year = 365.25 * 24.0 * 3600.0
+        load_sum = np.zeros((self.n_mooring_lines, len(self.mooring_fatigue_stations)))
+
+        for case_id in fatigue_case_ids:
+            if case_id not in case_to_row:
+                raise RuntimeError(f"Fatigue case {case_id} has no QBlade result.")
+
+            time_series = chan_time[case_to_row[case_id]]
+            probability = float(dlc_generator.cases[case_id].probability)
+            time = np.asarray(time_series["Time"], dtype=float)
+
+            if time.size < 2 or np.any(~np.isfinite(time)):
+                raise ValueError(f"Invalid time vector for fatigue case {case_id}.")
+
+            duration = float(time[-1] - time[0])
+
+            if duration <= 0.0:
+                raise ValueError(f"Non-positive duration for fatigue case {case_id}.")
+
+            annual_scale = probability * seconds_per_year / duration
+
+            for i_line in range(self.n_mooring_lines):
+                for i_station, station in enumerate(self.mooring_fatigue_stations):
+
+                    channel = (f"X_l For. MOO line{i_line+1} pos {station:.3f}")
+
+                    if channel not in time_series:
+                        raise KeyError(f'Missing QBlade mooring fatigue channel "{channel}".')
+
+                    # QBlade_wrapper already converts force channels N -> kN.
+                    tension = np.asarray(time_series[channel], dtype=float)
+
+                    if np.any(~np.isfinite(tension)):
+                        raise ValueError(f'Non-finite values in "{channel}".')
+
+                    if tension.size < 2 or np.ptp(tension) == 0.0:
+                        continue
+
+                    try:
+                        ranges = fatpack.find_rainflow_ranges(tension, k=256)
+                    except ValueError:
+                        continue
+
+                    ranges = np.asarray(ranges, dtype=float)
+                    ranges = ranges[np.isfinite(ranges) & (ranges > 0.0)]
+                    load_sum[i_line, i_station] += (annual_scale * np.sum(ranges ** m))
+
+        outputs["mooring_fatigue_load_sum"] = load_sum
+
+        return outputs
+
+    def _update_mooring_constraints(self, inputs, outputs):
+        mbl_n = np.asarray(inputs["mooring_MBL"], dtype=float)
+
+        if mbl_n.size != self.n_mooring_lines:
+            raise ValueError("mooring_MBL size does not match the number of mooring lines.")
+
+        if np.any(~np.isfinite(mbl_n)) or np.any(mbl_n <= 0.0):
+            raise ValueError("All mooring MBL values must be finite and positive.")
+
+        # Existing ULS constraint: load frozen, current resistance updated.
+        gamma = 2.4
+        outputs["moor_axial_load_ratio"] = (gamma * np.asarray(outputs["Max_MoorLineTension"]) / mbl_n)
+
+        if not self.mooring_fatigue_active:
+            return outputs
+
+        k = float(self.mooring_fatigue_options.get("tn_k", 316.0))
+        m = float(self.mooring_fatigue_options.get("tn_m", 3.0))
+        dff = float(self.mooring_fatigue_options.get("fatigue_design_factor", 3.0))
+
+        lifetime = float(np.atleast_1d(inputs["lifetime"])[0])
+
+        if k <= 0.0 or m <= 0.0 or dff <= 0.0 or lifetime <= 0.0:
+            raise ValueError("T-N parameters, DFF and design lifetime must be positive.")
+
+        # chan_time forces are stored in kN, so use MBL in kN as well.
+        mbl_kn = mbl_n * 1.0e-3
+
+        damage = (lifetime * np.asarray(outputs["mooring_fatigue_load_sum"]) / (k * mbl_kn[:, None] ** m))
+
+        outputs["mooring_fatigue_damage"] = damage
+        outputs["mooring_fatigue_constr"] = dff * damage
+
+        return outputs
+
+    def get_rotor_loading(self, sum_stats, outputs):
             
-            blade_grid_local = np.linspace(0,0.9,10) * inputs['ref_axis_blade'][-1,2]
-            blade_grid = np.hstack((blade_grid_local + inputs['Rhub'], inputs['Rtip']))
-            spline_Fz = PchipInterpolator(blade_grid, np.hstack((Fz, 0.)))
-            spline_Mx = PchipInterpolator(blade_grid, np.hstack((Mx, 0.)))
-            spline_My = PchipInterpolator(blade_grid, np.hstack((My, 0.)))
+            # this needs to be added to "ADDCHANNELS" input
+        try:
+            #outputs['AeroThrust'] = np.max(sum_stats['Aerodynamic Thrust']['max'])
+            outputs['AeroThrust'] = np.max(sum_stats['Aerodynamic Thrust']['mean'])
+            outputs['max_AeroThrust_ratio'] = 0.1
+        except Exception as e: 
+            outputs['AeroThrust'] = 0
+            outputs['max_AeroThrust_ratio'] = 0
+            print('[WARNING] : Could not assign value for "Aerodynamic Thrust". Please Make sure to add "Aerodynamic Thrust [N]" to "ADDCHANNELS" in "modeling options" file. ')
+            print('[ERROR] ', str(e))
 
-            r = inputs['r']
-            Fz_out = spline_Fz(r).flatten()
-            Mx_out = spline_Mx(r).flatten()
-            My_out = spline_My(r).flatten()
-
-            outputs['blade_maxTD_Mx'] = Mx_out
-            outputs['blade_maxTD_My'] = My_out
-            outputs['blade_maxTD_Fz'] = Fz_out
-
-            # Determine maximum root moment
-            if self.n_blades == 2:
-                blade_root_flap_moment = max([max(sum_stats['Y_b RootBend. Mom. BLD_1']['max']), max(sum_stats['Y_b RootBend. Mom. BLD_2']['max'])])
-                blade_root_oop_moment  = max([max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_1']['max']), max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_2']['max'])])
-                blade_root_tors_moment  = max([max(sum_stats['Z_b RootBend. Mom. BLD_1']['max']), max(sum_stats['Z_b RootBend. Mom. BLD_2']['max'])])
-            else:
-                blade_root_flap_moment = max([max(sum_stats['Y_b RootBend. Mom. BLD_1']['max']), max(sum_stats['Y_b RootBend. Mom. BLD_2']['max']), max(sum_stats['Y_b RootBend. Mom. BLD_3']['max'])])
-                blade_root_oop_moment  = max([max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_1']['max']), max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_2']['max']), max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_3']['max'])])
-                blade_root_tors_moment  = max([max(sum_stats['Z_b RootBend. Mom. BLD_1']['max']), max(sum_stats['Z_b RootBend. Mom. BLD_2']['max']), max(sum_stats['Z_b RootBend. Mom. BLD_3']['max'])])
+        return outputs
+        
+    def get_blade_loading(self, sum_stats, extreme_table, inputs, outputs):
             
-            outputs['max_RootMyb'] = blade_root_flap_moment
-            outputs['max_RootMyc'] = blade_root_oop_moment
-            outputs['max_RootMzb'] = blade_root_tors_moment
+        """
+        Find the spanwise loading along the blade span.
 
-            ## Get hub moments and forces in the non-rotating frame
-            outputs['hub_Fxyz'] = np.array([extreme_table['LSShftF'][np.argmax(sum_stats['LSShftF']['max'])]['X_s For. Shaft Const.'],
-                                        extreme_table['LSShftF'][np.argmax(sum_stats['LSShftF']['max'])]['Y_s For. Shaft Const.'],
-                                        extreme_table['LSShftF'][np.argmax(sum_stats['LSShftF']['max'])]['Z_s For. Shaft Const.']]) # TODO why the scalin if already in kN*1.e3
-            outputs['hub_Mxyz'] = np.array([extreme_table['LSShftM'][np.argmax(sum_stats['LSShftM']['max'])]['X_s Mom. Shaft Const.'],
-                                        extreme_table['LSShftM'][np.argmax(sum_stats['LSShftM']['max'])]['Y_s Mom. Shaft Const.'],
-                                        extreme_table['LSShftM'][np.argmax(sum_stats['LSShftM']['max'])]['Z_s Mom. Shaft Const.']]) # TODO why the scalin if already in kN*1.e3
+        Parameters
+        ----------
+        sum_stats : pd.DataFrame
+        extreme_table : dict
+        """
 
-            # Aero-only for WISDEM (outputs are in N and N-m)
-            outputs['hub_Fxyz_aero'] = np.array([extreme_table['RtFldF'][np.argmax(sum_stats['RtFldF']['max'])]['Aerodynamic Thrust']* 1e03,
-                                                extreme_table['RtFldF'][np.argmax(sum_stats['RtFldF']['max'])]['Aerodynamic Force in Hub Y_h Direction']* 1e03,
-                                                extreme_table['RtFldF'][np.argmax(sum_stats['RtFldF']['max'])]['Aerodynamic Force in Hub Z_h Direction']* 1e03])
-            outputs['hub_Mxyz_aero'] = np.array([extreme_table['RtFldM'][np.argmax(sum_stats['RtFldM']['max'])]['Aerodynamic Moment in Hub X_h Direction']* 1e03,
-                                                extreme_table['RtFldM'][np.argmax(sum_stats['RtFldM']['max'])]['Aerodynamic Moment in Hub Y_h Direction']* 1e03,
-                                                extreme_table['RtFldM'][np.argmax(sum_stats['RtFldM']['max'])]['Aerodynamic Moment in Hub Z_h Direction']* 1e03])
-            ## Post process aerodynamic data
-            # Angles of attack - max, std, mean
-            blade1_chans_aoa = ["Angle of Attack BLD_1 pos 0.100", "Angle of Attack BLD_1 pos 0.200", "Angle of Attack BLD_1 pos 0.300", "Angle of Attack BLD_1 pos 0.400", "Angle of Attack BLD_1 pos 0.500", "Angle of Attack BLD_1 pos 0.600", "Angle of Attack BLD_1 pos 0.700", "Angle of Attack BLD_1 pos 0.800", "Angle of Attack BLD_1 pos 0.900"]
-            blade2_chans_aoa = ["Angle of Attack BLD_2 pos 0.100", "Angle of Attack BLD_2 pos 0.200", "Angle of Attack BLD_2 pos 0.300", "Angle of Attack BLD_2 pos 0.400", "Angle of Attack BLD_2 pos 0.500", "Angle of Attack BLD_2 pos 0.600", "Angle of Attack BLD_2 pos 0.700", "Angle of Attack BLD_2 pos 0.800", "Angle of Attack BLD_2 pos 0.900"]
+        # Determine maximum deflection magnitudes
+        if self.n_blades == 2:
+            defl_mag = [max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_1']['max']), max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_2']['max'])]
+        else:
+            defl_mag = [max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_1']['max']), max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_2']['max']), max(sum_stats['X_c Tip Trl.Def. (OOP) BLD_3']['max'])]
+        # Get the maximum out of plane blade deflection
+        outputs["max_TipDxc"] = np.max(defl_mag)
+
+        # Return moments around x and y and axial force along blade span at instance of largest flapwise bending moment at each node
+        My_chans = ["Y_b RootBend. Mom. BLD_", "Y_l Mom. BLD_ pos 0.100", "Y_l Mom. BLD_ pos 0.200", "Y_l Mom. BLD_ pos 0.300", "Y_l Mom. BLD_ pos 0.400", "Y_l Mom. BLD_ pos 0.500", "Y_l Mom. BLD_ pos 0.600", "Y_l Mom. BLD_ pos 0.700", "Y_l Mom. BLD_ pos 0.800", "Y_l Mom. BLD_ pos 0.900"]
+        Mx_chans = ["X_b RootBend. Mom. BLD_", "X_l Mom. BLD_ pos 0.100", "X_l Mom. BLD_ pos 0.200", "X_l Mom. BLD_ pos 0.300", "X_l Mom. BLD_ pos 0.400", "X_l Mom. BLD_ pos 0.500", "X_l Mom. BLD_ pos 0.600", "X_l Mom. BLD_ pos 0.700", "X_l Mom. BLD_ pos 0.800", "X_l Mom. BLD_ pos 0.900"]
+        Fz_chans = ["Z_b Root For. BLD_", "Z_l For. BLD_ pos 0.100", "Z_l For. BLD_ pos 0.200", "Z_l For. BLD_ pos 0.300", "Z_l For. BLD_ pos 0.400", "Z_l For. BLD_ pos 0.500", "Z_l For. BLD_ pos 0.600", "Z_l For. BLD_ pos 0.700", "Z_l For. BLD_ pos 0.800", "Z_l For. BLD_ pos 0.900"]
             
-            aoa_max_B1  = [np.max(sum_stats[var]['max'])    for var in blade1_chans_aoa]
-            aoa_mean_B1 = [np.mean(sum_stats[var]['mean'])  for var in blade1_chans_aoa]
-            aoa_std_B1  = [np.mean(sum_stats[var]['std'])   for var in blade1_chans_aoa]
-            aoa_max_B2  = [np.max(sum_stats[var]['max'])    for var in blade2_chans_aoa]
-            aoa_mean_B2 = [np.mean(sum_stats[var]['mean'])  for var in blade2_chans_aoa]
-            aoa_std_B2  = [np.mean(sum_stats[var]['std'])   for var in blade2_chans_aoa]
+        Fz = []
+        Mx = []
+        My = []
+        for My_chan,Mx_chan,Fz_chan in zip(My_chans, Mx_chans, Fz_chans):
             if self.n_blades == 2:
-                spline_aoa_max      = PchipInterpolator(self.R_out_AD, np.max([aoa_max_B1, aoa_max_B2], axis=0))
-                spline_aoa_std      = PchipInterpolator(self.R_out_AD, np.mean([aoa_std_B1, aoa_std_B2], axis=0))
-                spline_aoa_mean     = PchipInterpolator(self.R_out_AD, np.mean([aoa_mean_B1, aoa_mean_B2], axis=0))
-            elif self.n_blades == 3:
-                blade3_chans_aoa = ["Angle of Attack BLD_3 pos 0.100", "Angle of Attack BLD_3 pos 0.200", "Angle of Attack BLD_3 pos 0.300", "Angle of Attack BLD_3 pos 0.400", "Angle of Attack BLD_3 pos 0.500", "Angle of Attack BLD_3 pos 0.600", "Angle of Attack BLD_3 pos 0.700", "Angle of Attack BLD_3 pos 0.800", "Angle of Attack BLD_3 pos 0.900"]
-                aoa_max_B3          = [np.max(sum_stats[var]['max'])    for var in blade3_chans_aoa]
-                aoa_mean_B3         = [np.mean(sum_stats[var]['mean'])  for var in blade3_chans_aoa]
-                aoa_std_B3          = [np.mean(sum_stats[var]['std'])   for var in blade3_chans_aoa]
-                spline_aoa_max      = PchipInterpolator(self.R_out_AD, np.max([aoa_max_B1, aoa_max_B2, aoa_max_B3], axis=0))
-                spline_aoa_std      = PchipInterpolator(self.R_out_AD, np.mean([aoa_max_B1, aoa_std_B2, aoa_std_B3], axis=0))
-                spline_aoa_mean     = PchipInterpolator(self.R_out_AD, np.mean([aoa_mean_B1, aoa_mean_B2, aoa_mean_B3], axis=0))
+                idx_BLD = My_chan.index('BLD_')
+                My_chan_bld1 = My_chan[:idx_BLD+4] + '1' + My_chan[idx_BLD+4:]
+                My_chan_bld2 = My_chan[:idx_BLD+4] + '2' + My_chan[idx_BLD+4:]
             else:
-                raise Exception('The calculations only support 2 or 3 bladed rotors')
+                idx_BLD = My_chan.index('BLD_')
+                My_chan_bld1 = My_chan[:idx_BLD+4] + '1' + My_chan[idx_BLD+4:]
+                My_chan_bld2 = My_chan[:idx_BLD+4] + '2' + My_chan[idx_BLD+4:]
+                My_chan_bld3 = My_chan[:idx_BLD+4] + '3' + My_chan[idx_BLD+4:]
+                bld_idx_max = np.argmax([max(sum_stats[My_chan_bld1]['max']), max(sum_stats[My_chan_bld2]['max']), max(sum_stats[My_chan_bld3]['max'])])
+                # TODO what about Mz here?
+                My_max_chan = My_chan[:idx_BLD+4] + str(bld_idx_max+1) + My_chan[idx_BLD+4:]
+                My.append(extreme_table[My_max_chan][np.argmax(sum_stats[My_max_chan]['max'])][My_chan[:idx_BLD+4] + str(bld_idx_max+1) + My_chan[idx_BLD+4:]])
+                Mx.append(extreme_table[My_max_chan][np.argmax(sum_stats[My_max_chan]['max'])][Mx_chan[:idx_BLD+4] + str(bld_idx_max+1) + Mx_chan[idx_BLD+4:]])
+                Fz.append(extreme_table[My_max_chan][np.argmax(sum_stats[My_max_chan]['max'])][Fz_chan[:idx_BLD+4] + str(bld_idx_max+1) + Fz_chan[idx_BLD+4:]])
 
-            outputs['max_aoa']  = spline_aoa_max(r)
-            outputs['std_aoa']  = spline_aoa_std(r)
-            outputs['mean_aoa'] = spline_aoa_mean(r)
 
-    def get_tower_loading(self, inputs, outputs):
+        if np.any(np.isnan(Fz)):
+            logger.warning('WARNING: nans found in Fz extremes')
+            Fz[np.isnan(Fz)] = 0.0
+        if np.any(np.isnan(Mx)):
+            logger.warning('WARNING: nans found in Mx extremes')
+            Mx[np.isnan(Mx)] = 0.0
+        if np.any(np.isnan(My)):
+            logger.warning('WARNING: nans found in My extremes')
+            My[np.isnan(My)] = 0.0
+        
+        blade_grid_local = np.linspace(0,0.9,10) * inputs['ref_axis_blade'][-1,2]
+        blade_grid = np.hstack((blade_grid_local + inputs['Rhub'], inputs['Rtip']))
+        spline_Fz = PchipInterpolator(blade_grid, np.hstack((Fz, 0.)))
+        spline_Mx = PchipInterpolator(blade_grid, np.hstack((Mx, 0.)))
+        spline_My = PchipInterpolator(blade_grid, np.hstack((My, 0.)))
+
+        r = inputs['r']
+        Fz_out = spline_Fz(r).flatten()
+        Mx_out = spline_Mx(r).flatten()
+        My_out = spline_My(r).flatten()
+
+        outputs['blade_maxTD_Mx'] = Mx_out
+        outputs['blade_maxTD_My'] = My_out
+        outputs['blade_maxTD_Fz'] = Fz_out
+
+        # Determine maximum root moment
+        if self.n_blades == 2:
+            blade_root_flap_moment = max([max(sum_stats['Y_b RootBend. Mom. BLD_1']['max']), max(sum_stats['Y_b RootBend. Mom. BLD_2']['max'])])
+            blade_root_oop_moment  = max([max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_1']['max']), max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_2']['max'])])
+            blade_root_tors_moment  = max([max(sum_stats['Z_b RootBend. Mom. BLD_1']['max']), max(sum_stats['Z_b RootBend. Mom. BLD_2']['max'])])
+        else:
+            blade_root_flap_moment = max([max(sum_stats['Y_b RootBend. Mom. BLD_1']['max']), max(sum_stats['Y_b RootBend. Mom. BLD_2']['max']), max(sum_stats['Y_b RootBend. Mom. BLD_3']['max'])])
+            blade_root_oop_moment  = max([max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_1']['max']), max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_2']['max']), max(sum_stats['Y_c RootBend. Mom. (OOP) BLD_3']['max'])])
+            blade_root_tors_moment  = max([max(sum_stats['Z_b RootBend. Mom. BLD_1']['max']), max(sum_stats['Z_b RootBend. Mom. BLD_2']['max']), max(sum_stats['Z_b RootBend. Mom. BLD_3']['max'])])
+        
+        outputs['max_RootMyb'] = blade_root_flap_moment
+        outputs['max_RootMyc'] = blade_root_oop_moment
+        outputs['max_RootMzb'] = blade_root_tors_moment
+
+        ## Get hub moments and forces in the non-rotating frame
+        outputs['hub_Fxyz'] = np.array([extreme_table['LSShftF'][np.argmax(sum_stats['LSShftF']['max'])]['X_s For. Shaft Const.'],
+                                    extreme_table['LSShftF'][np.argmax(sum_stats['LSShftF']['max'])]['Y_s For. Shaft Const.'],
+                                    extreme_table['LSShftF'][np.argmax(sum_stats['LSShftF']['max'])]['Z_s For. Shaft Const.']]) # TODO why the scalin if already in kN*1.e3
+        outputs['hub_Mxyz'] = np.array([extreme_table['LSShftM'][np.argmax(sum_stats['LSShftM']['max'])]['X_s Mom. Shaft Const.'],
+                                    extreme_table['LSShftM'][np.argmax(sum_stats['LSShftM']['max'])]['Y_s Mom. Shaft Const.'],
+                                    extreme_table['LSShftM'][np.argmax(sum_stats['LSShftM']['max'])]['Z_s Mom. Shaft Const.']]) # TODO why the scalin if already in kN*1.e3
+        
+        # Aero-only for WISDEM (outputs are in N and N-m)
+        outputs['hub_Fxyz_aero'] = 1.e3 * np.array([extreme_table['RtFldF'][np.argmax(sum_stats['RtFldF']['max'])][var] for var in qbwrap.magnitude_channels_default['RtFldF']])
+        outputs['hub_Mxyz_aero'] = 1.e3 * np.array([extreme_table['RtFldM'][np.argmax(sum_stats['RtFldM']['max'])][var] for var in qbwrap.magnitude_channels_default['RtFldM']])
+
+        ## Post process aerodynamic data
+        # Angles of attack - max, std, mean
+        blade1_chans_aoa = ["Angle of Attack BLD_1 pos 0.100", "Angle of Attack BLD_1 pos 0.200", "Angle of Attack BLD_1 pos 0.300", "Angle of Attack BLD_1 pos 0.400", "Angle of Attack BLD_1 pos 0.500", "Angle of Attack BLD_1 pos 0.600", "Angle of Attack BLD_1 pos 0.700", "Angle of Attack BLD_1 pos 0.800", "Angle of Attack BLD_1 pos 0.900"]
+        blade2_chans_aoa = ["Angle of Attack BLD_2 pos 0.100", "Angle of Attack BLD_2 pos 0.200", "Angle of Attack BLD_2 pos 0.300", "Angle of Attack BLD_2 pos 0.400", "Angle of Attack BLD_2 pos 0.500", "Angle of Attack BLD_2 pos 0.600", "Angle of Attack BLD_2 pos 0.700", "Angle of Attack BLD_2 pos 0.800", "Angle of Attack BLD_2 pos 0.900"]
+        
+        aoa_max_B1  = [np.max(sum_stats[var]['max'])    for var in blade1_chans_aoa]
+        aoa_mean_B1 = [np.mean(sum_stats[var]['mean'])  for var in blade1_chans_aoa]
+        aoa_std_B1  = [np.mean(sum_stats[var]['std'])   for var in blade1_chans_aoa]
+        aoa_max_B2  = [np.max(sum_stats[var]['max'])    for var in blade2_chans_aoa]
+        aoa_mean_B2 = [np.mean(sum_stats[var]['mean'])  for var in blade2_chans_aoa]
+        aoa_std_B2  = [np.mean(sum_stats[var]['std'])   for var in blade2_chans_aoa]
+        if self.n_blades == 2:
+            spline_aoa_max      = PchipInterpolator(self.R_out_AD, np.max([aoa_max_B1, aoa_max_B2], axis=0))
+            spline_aoa_std      = PchipInterpolator(self.R_out_AD, np.mean([aoa_std_B1, aoa_std_B2], axis=0))
+            spline_aoa_mean     = PchipInterpolator(self.R_out_AD, np.mean([aoa_mean_B1, aoa_mean_B2], axis=0))
+        elif self.n_blades == 3:
+            blade3_chans_aoa = ["Angle of Attack BLD_3 pos 0.100", "Angle of Attack BLD_3 pos 0.200", "Angle of Attack BLD_3 pos 0.300", "Angle of Attack BLD_3 pos 0.400", "Angle of Attack BLD_3 pos 0.500", "Angle of Attack BLD_3 pos 0.600", "Angle of Attack BLD_3 pos 0.700", "Angle of Attack BLD_3 pos 0.800", "Angle of Attack BLD_3 pos 0.900"]
+            aoa_max_B3          = [np.max(sum_stats[var]['max'])    for var in blade3_chans_aoa]
+            aoa_mean_B3         = [np.mean(sum_stats[var]['mean'])  for var in blade3_chans_aoa]
+            aoa_std_B3          = [np.mean(sum_stats[var]['std'])   for var in blade3_chans_aoa]
+            spline_aoa_max      = PchipInterpolator(self.R_out_AD, np.max([aoa_max_B1, aoa_max_B2, aoa_max_B3], axis=0))
+            spline_aoa_std      = PchipInterpolator(self.R_out_AD, np.mean([aoa_max_B1, aoa_std_B2, aoa_std_B3], axis=0))
+            spline_aoa_mean     = PchipInterpolator(self.R_out_AD, np.mean([aoa_mean_B1, aoa_mean_B2, aoa_mean_B3], axis=0))
+        else:
+            raise Exception('The calculations only support 2 or 3 bladed rotors')
+
+        outputs['max_aoa']  = spline_aoa_max(r)
+        outputs['std_aoa']  = spline_aoa_std(r)
+        outputs['mean_aoa'] = spline_aoa_mean(r)
+
+        return outputs
+
+    def get_tower_loading(self, sum_stats, extreme_table, inputs, outputs):
         """
         Find the loading along the tower height.
 
@@ -2343,9 +3471,6 @@ class QBLADELoadCases(ExplicitComponent):
         sum_stats : pd.DataFrame
         extreme_table : dict
         """
-        sum_stats = self.cruncher.summary_stats
-        extreme_table = self.cruncher.extremes
-
         tower_chans_Fx = ["X_tb For. TWR Bot. Constr.", "X_l For. TWR pos 0.100", "X_l For. TWR pos 0.200", "X_l For. TWR pos 0.300", "X_l For. TWR pos 0.400", "X_l For. TWR pos 0.500", "X_l For. TWR pos 0.600", "X_l For. TWR pos 0.700", "X_l For. TWR pos 0.800", "X_l For. TWR pos 0.900", "X_tt For. TWR Top Constr."]
         tower_chans_Fy = ["Y_tb For. TWR Bot. Constr.", "Y_l For. TWR pos 0.100", "Y_l For. TWR pos 0.200", "Y_l For. TWR pos 0.300", "Y_l For. TWR pos 0.400", "Y_l For. TWR pos 0.500", "Y_l For. TWR pos 0.600", "Y_l For. TWR pos 0.700", "Y_l For. TWR pos 0.800", "Y_l For. TWR pos 0.900", "Y_tt For. TWR Top Constr."]
         tower_chans_Fz = ["Z_tb For. TWR Bot. Constr.", "Z_l For. TWR pos 0.100", "Z_l For. TWR pos 0.200", "Z_l For. TWR pos 0.300", "Z_l For. TWR pos 0.400", "Z_l For. TWR pos 0.500", "Z_l For. TWR pos 0.600", "Z_l For. TWR pos 0.700", "Z_l For. TWR pos 0.800", "Z_l For. TWR pos 0.900", "Z_tt For. TWR Top Constr."]
@@ -2354,23 +3479,21 @@ class QBLADELoadCases(ExplicitComponent):
         tower_chans_Mz = ["Z_tb Mom. TWR Bot. Constr.", "Z_l Mom. TWR pos 0.100", "Z_l Mom. TWR pos 0.200", "Z_l Mom. TWR pos 0.300", "Z_l Mom. TWR pos 0.400", "Z_l Mom. TWR pos 0.500", "Z_l Mom. TWR pos 0.600", "Z_l Mom. TWR pos 0.700", "Z_l Mom. TWR pos 0.800", "Z_l Mom. TWR pos 0.900", "Z_tt Mom. TWR Top Constr."]
 
         fatb_max_chan   = "Y_tb Mom. TWR Bot. Constr."
-        fatb_max        = np.max(sum_stats[fatb_max_chan]['max'])
-        idx             = np.argmax(sum_stats[fatb_max_chan]['max'])       
+
         # Get the maximum fore-aft moment at tower base, 
         # We use OF channel naming convention from here on out to be able to use the standard constraint convetnions
-        outputs["max_TwrBsMyt"] = fatb_max
-        outputs["max_TwrBsMyt_ratio"] = fatb_max / self.options['opt_options']['constraints']['control']['Max_TwrBsMyt']['max']
+        outputs["max_TwrBsMyt"] = np.max(sum_stats[fatb_max_chan]['max'])
         outputs["max_XtbMom"] = np.max(sum_stats["X_tb Mom. TWR Bot. Constr."]['max'])
         outputs["max_YtbMom"] = np.max(sum_stats["Y_tb Mom. TWR Bot. Constr."]['max'])
         outputs["max_ZtbMom"] = np.max(sum_stats["Z_tb Mom. TWR Bot. Constr."]['max'])
-
+        outputs["max_TwrBsMyt_ratio"] = np.max(sum_stats[fatb_max_chan]['max'])/self.options['opt_options']['constraints']['control']['Max_TwrBsMyt']['max']
         # Return forces and moments along tower height at instance of largest fore-aft tower base moment
-        Fx = [extreme_table[fatb_max_chan][idx][var] for var in tower_chans_Fx]
-        Fy = [extreme_table[fatb_max_chan][idx][var] for var in tower_chans_Fy]
-        Fz = [extreme_table[fatb_max_chan][idx][var] for var in tower_chans_Fz]
-        Mx = [extreme_table[fatb_max_chan][idx][var] for var in tower_chans_Mx]
-        My = [extreme_table[fatb_max_chan][idx][var] for var in tower_chans_My]
-        Mz = [extreme_table[fatb_max_chan][idx][var] for var in tower_chans_Mz]
+        Fx = [extreme_table[fatb_max_chan][np.argmax(sum_stats[fatb_max_chan]['max'])][var] for var in tower_chans_Fx]
+        Fy = [extreme_table[fatb_max_chan][np.argmax(sum_stats[fatb_max_chan]['max'])][var] for var in tower_chans_Fy]
+        Fz = [extreme_table[fatb_max_chan][np.argmax(sum_stats[fatb_max_chan]['max'])][var] for var in tower_chans_Fz]
+        Mx = [extreme_table[fatb_max_chan][np.argmax(sum_stats[fatb_max_chan]['max'])][var] for var in tower_chans_Mx]
+        My = [extreme_table[fatb_max_chan][np.argmax(sum_stats[fatb_max_chan]['max'])][var] for var in tower_chans_My]
+        Mz = [extreme_table[fatb_max_chan][np.argmax(sum_stats[fatb_max_chan]['max'])][var] for var in tower_chans_Mz]
 
         # Spline results on tower basic grid
         tower_grid = np.linspace(0,1,11) # we require this spacing for WEIS/QBlade
@@ -2383,7 +3506,7 @@ class QBLADELoadCases(ExplicitComponent):
 
         z_full = inputs['tower_z_full']
         z_sec, _ = util.nodal2sectional(z_full)
-        z = (z_sec - z_sec[0]) / (z_sec[-1] - z_sec[0])
+        z = (z_sec - z_full[0]) / (z_full[-1] - z_full[0])
 
         outputs['tower_maxMy_Fx'] = spline_Fx(z)
         outputs['tower_maxMy_Fy'] = spline_Fy(z)
@@ -2391,8 +3514,16 @@ class QBLADELoadCases(ExplicitComponent):
         outputs['tower_maxMy_Mx'] = spline_Mx(z)
         outputs['tower_maxMy_My'] = spline_My(z)
         outputs['tower_maxMy_Mz'] = spline_Mz(z)
+        
+        return outputs
 
-    def get_monopile_loading(self, inputs, outputs):
+    @staticmethod
+    def _monopile_mudline_z(inputs):
+        """Mudline in monopile_z_full coordinates, which start at the pile base (WISDEM local z)."""
+        z_full, z_msl = inputs['monopile_z_full'], inputs['monopile_z']
+        return float(z_full[0] - z_msl[0] - inputs['water_depth'][0])
+
+    def get_monopile_loading(self, sum_stats, extreme_table, inputs, outputs):
         """
         Find the loading along the monopile length.
 
@@ -2402,40 +3533,25 @@ class QBLADELoadCases(ExplicitComponent):
         extreme_table : dict
         """
 
-        sum_stats = self.cruncher.summary_stats
-        extreme_table = self.cruncher.extremes
+        names = self._qblade_monopile_sensor_names()
+        monopile_chans_Fx = [f"X_l For. {n}" for n in names]
+        monopile_chans_Fy = [f"Y_l For. {n}" for n in names]
+        monopile_chans_Fz = [f"Z_l For. {n}" for n in names]
+        monopile_chans_Mx = [f"X_l Mom. {n}" for n in names]
+        monopile_chans_My = [f"Y_l Mom. {n}" for n in names]
+        monopile_chans_Mz = [f"Z_l Mom. {n}" for n in names]
 
-        monopile_chans_Fx = []
-        monopile_chans_Fy = []
-        monopile_chans_Fz = []
-        monopile_chans_Mx = []
-        monopile_chans_My = []
-        monopile_chans_Mz = []
-        
-        for idx, member in enumerate (self.qb_vt['QBladeOcean']['SUB_Sensors']):
-            if idx == len(self.qb_vt['QBladeOcean']['SUB_Sensors']) - 1:
-                rel_member_pos = 1
-            else:
-                rel_member_pos = 0
-            monopile_chans_Fx += [f"X_l For. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_Fy += [f"Y_l For. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_Fz += [f"Z_l For. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_Mx += [f"X_l Mom. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_My += [f"Y_l Mom. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-            monopile_chans_Mz += [f"Z_l Mom. SUB_member_{member-1} pos {rel_member_pos:.3f}"]
-
+        max_chan   = "Y_l Mom. SUB_member_0 pos 0.000"
 
         # # Get the maximum of signal M1N1MKye
-        max_chan   = "Y_l Mom. SUB_member_0 pos 0.000"
         outputs["max_M1N1MKye"] = np.max(sum_stats[max_chan]['max'])
-        idx = np.argmax(sum_stats[max_chan]['max'])
         # # Return forces and moments along monopile at instance of largest fore-aft tower base moment
-        Fx = [extreme_table[max_chan][idx][var] for var in monopile_chans_Fx]
-        Fy = [extreme_table[max_chan][idx][var] for var in monopile_chans_Fy]
-        Fz = [extreme_table[max_chan][idx][var] for var in monopile_chans_Fz]
-        Mx = [extreme_table[max_chan][idx][var] for var in monopile_chans_Mx]
-        My = [extreme_table[max_chan][idx][var] for var in monopile_chans_My]
-        Mz = [extreme_table[max_chan][idx][var] for var in monopile_chans_Mz]
+        Fx = [extreme_table[max_chan][np.argmax(sum_stats[max_chan]['max'])][var] for var in monopile_chans_Fx]
+        Fy = [extreme_table[max_chan][np.argmax(sum_stats[max_chan]['max'])][var] for var in monopile_chans_Fy]
+        Fz = [extreme_table[max_chan][np.argmax(sum_stats[max_chan]['max'])][var] for var in monopile_chans_Fz]
+        Mx = [extreme_table[max_chan][np.argmax(sum_stats[max_chan]['max'])][var] for var in monopile_chans_Mx]
+        My = [extreme_table[max_chan][np.argmax(sum_stats[max_chan]['max'])][var] for var in monopile_chans_My]
+        Mz = [extreme_table[max_chan][np.argmax(sum_stats[max_chan]['max'])][var] for var in monopile_chans_Mz]
 
         # # Spline results on grid of channel locations along the monopile
         spline_Fx      = PchipInterpolator(self.Z_out_QBO_mpl, Fx)
@@ -2447,19 +3563,22 @@ class QBLADELoadCases(ExplicitComponent):
 
         z_full = inputs['monopile_z_full']
         z_sec, _ = util.nodal2sectional(z_full)
-        z = (z_sec - z_sec[0]) / (z_sec[-1] - z_sec[0])
+        mudline = self._monopile_mudline_z(inputs)
+        # Sensors span only the exposed pile; embedded nodes have no QBlade
+        # load solution. Extend the mudline loads below the rigid support.
+        z = np.clip((z_sec - mudline) / (z_full[-1] - mudline), 0.0, 1.0)
 
-        # QBladeOcean reports in N, but ElastoDyn and units here report in kN, so scale by 0.001
-        outputs['monopile_maxMy_Fx'] = 1e-3*spline_Fx(z)
-        outputs['monopile_maxMy_Fy'] = 1e-3*spline_Fy(z)
-        outputs['monopile_maxMy_Fz'] = 1e-3*spline_Fz(z)
-        outputs['monopile_maxMy_Mx'] = 1e-3*spline_Mx(z)
-        outputs['monopile_maxMy_My'] = 1e-3*spline_My(z)
-        outputs['monopile_maxMy_Mz'] = 1e-3*spline_Mz(z)
+        # The output reader already converts forces/moments to kN/kN*m.
+        outputs['monopile_maxMy_Fx'] = spline_Fx(z)
+        outputs['monopile_maxMy_Fy'] = spline_Fy(z)
+        outputs['monopile_maxMy_Fz'] = spline_Fz(z)
+        outputs['monopile_maxMy_Mx'] = spline_Mx(z)
+        outputs['monopile_maxMy_My'] = spline_My(z)
+        outputs['monopile_maxMy_Mz'] = spline_Mz(z)
 
         return outputs
     
-    def get_control_measures(self, inputs, outputs):
+    def get_control_measures(self, sum_stats, chan_time, inputs, outputs):
         '''
         calculate control measures:
             - rotor_overspeed
@@ -2468,49 +3587,49 @@ class QBLADELoadCases(ExplicitComponent):
             - sum_stats : pd.DataFrame
         '''
 
-        nblades = self.qb_vt['Main']['NUMBLD'] 
-        chanmax = [f'Pitch Angle BLD_{k+1}' for k in range(nblades)]
-        chanmax += ['HSS Rpm','NcIMUTA']   # Note: this order needs to be maintained for the indexing below to work
-        maxes   = self.cruncher.get_load_rankings(chanmax, ['abs'])
-
         # rotor overspeed
-        max_gen_speed = maxes['val'].loc[maxes['channel'] == 'HSS Rpm'].values[0]
-        outputs['rotor_overspeed'] = (max_gen_speed * np.pi/30. / self.qb_vt['DISCON_in']['PC_RefSpd'] ) - 1.0    # Convert to rad/s (like DISCON) and normalize
+        outputs['rotor_overspeed'] = (np.max(sum_stats['HSS Rpm']['max']) * np.pi/30. / self.qb_vt['DISCON_in']['PC_RefSpd'] ) - 1.0
 
         # nacelle accelleration
-        outputs['max_nac_accel'] = maxes['val'].loc[maxes['channel'] == 'NcIMUTA'].values[0] 
+        outputs['max_nac_accel'] = sum_stats['NcIMUTA']['max'].max()
 
-        # Pitch rates
-        max_pitch_rates = maxes['val'].to_numpy()[:nblades]
-        outputs['max_pitch_rate_sim'] = max_pitch_rates.max() / np.rad2deg(self.qb_vt['DISCON_in']['PC_MaxRat'])        # normalize by ROSCO pitch rate
+        # Max pitch rate
+        max_pitch_rates = np.r_[sum_stats['Pitch Vel. BLD_1']['max'],sum_stats['Pitch Vel. BLD_2']['max'],sum_stats['Pitch Vel. BLD_3']['max']]
+        outputs['max_pitch_rate_sim'] = max(max_pitch_rates)  / np.rad2deg(self.qb_vt['DISCON_in']['PC_MaxRat'])        # normalize by ROSCO pitch rate
 
         # pitch travel and duty cycle
         if self.options['modeling_options']['General']['qblade_configuration']['keep_time']: # TODO keep time is a dummy variable in QBlade for now
             tot_time = 0
             tot_travel = 0
             num_dir_changes = 0
-            max_pitch_rates = [0,0,0]
-            for i_ts in range(self.cruncher.noutputs):
-                iout = self.cruncher.outputs[i_ts].copy()
-                iout.trim_data(self.TStart[i_ts], self.TMax[i_ts])
+            for i_ts, ts in enumerate(chan_time):
+                t_span = ts['Time'][-1] - ts['Time'][0]
+                for i_blade in range(self.qb_vt['Main']['NUMBLD']):
+                    ts[f'dBldPitch{i_blade+1}'] = np.r_[0,np.diff(ts[f'Pitch Angle BLD_{i_blade+1}'])] / self.qb_vt['QSim']['TIMESTEP']
 
-                # total time
-                tot_time += iout.elapsed_time
+                    time_ind = ts['Time'] >= ts['Time'][0]
 
-                for i_blade in range(nblades):
+                    # total time
+                    tot_time += t_span
+
                     # total pitch travel (\int |\dot{\frac{d\theta}{dt}| dt)
-                    tot_travel += iout.total_travel(f'Pitch Angle BLD_{i_blade+1}')
+                    tot_travel += np.trapezoid(np.abs(ts[f'dBldPitch{i_blade+1}'])[time_ind], x=ts['Time'][time_ind])
 
                     # number of direction changes on each blade
-                    num_dir_changes += 0.5 * np.sum(np.abs(np.diff(np.sign(iout[f'Pitch Angle BLD_{i_blade+1}']))))
+                    num_dir_changes += np.sum(np.abs(np.diff(np.sign(ts[f'dBldPitch{i_blade+1}'][time_ind])))) / 2
 
             # Normalize by number of blades, total time
-            outputs['avg_pitch_travel'] = tot_travel / nblades / tot_time
-            outputs['pitch_duty_cycle'] = num_dir_changes / nblades / tot_time
+            avg_travel_per_sec = tot_travel / self.qb_vt['Main']['NUMBLD']  / tot_time
+            outputs['avg_pitch_travel'] = avg_travel_per_sec
+
+            dir_change_per_sec = num_dir_changes / self.qb_vt['Main']['NUMBLD']  / tot_time
+            outputs['pitch_duty_cycle'] = dir_change_per_sec
         else:
-            logger.warning('openmdao_openfast warning: avg_pitch_travel, and pitch_duty_cycle require keep_time = True')    
+            logger.warning('openmdao_qblade warning: avg_pitch_travel, and pitch_duty_cycle require keep_time = True')
+
+        return outputs
     
-    def get_floating_measures(self, inputs, outputs):
+    def get_floating_measures(self, sum_stats, chan_time, inputs, outputs):
         '''
         calculate floating measures:
             - Std_PtfmPitch (max over all dlcs if constraint, mean otheriwse)
@@ -2519,7 +3638,6 @@ class QBLADELoadCases(ExplicitComponent):
         given:
             - sum_stats : pd.DataFrame
         '''
-        sum_stats = self.cruncher.summary_stats
 
         if self.options['opt_options']['constraints']['control']['Std_PtfmPitch']['flag']:
             outputs['Std_PtfmPitch'] = np.max(sum_stats['NP Pitch Y_l']['std'])
@@ -2529,11 +3647,15 @@ class QBLADELoadCases(ExplicitComponent):
         outputs['Max_PtfmPitch']  = np.max(sum_stats['NP Pitch Y_l']['max'])
         outputs['Mean_PtfmPitch']  = np.max(sum_stats['NP Pitch Y_l']['mean'])
 
+        max_offset_ts = 0 #modfied, added
+        outputs['Max_Offset'] = 0 #modfied, added
+        
         # Max platform offset        
-        for i_ts in range(self.cruncher.noutputs):
-            iout = self.cruncher.outputs[i_ts].copy()
-            max_offset_ts = np.sqrt(iout['NP Trans. X_g']**2 + iout['NP Trans. Y_g']**2).max()
-            outputs['Max_Offset'] = np.r_[outputs['Max_Offset'],max_offset_ts].max()
+        for timeseries in chan_time:
+            max_offset_ts = np.sqrt(timeseries['NP Trans. X_g']**2 + timeseries['NP Trans. Y_g']**2).max()
+            outputs['Max_Offset'] = max(outputs['Max_Offset'], max_offset_ts)  #modfied
+            
+        return outputs
 
     def calc_fractional_curved_length(self, control_points):
         # function returns the total curved blade length and the fractional length at each control point
@@ -2562,44 +3684,212 @@ class QBLADELoadCases(ExplicitComponent):
         if missing_stations:
             raise ValueError(f"{component} is missing the following required stations: {missing_stations}, please modify the modeling file accordingly")
         
-    def save_iterations(self, discrete_outputs):
-        sum_stats = self.cruncher.summary_stats
-        DELs = self.cruncher.dels
-        
-        # Check if we should only store the first and last iteration
-        # This logic deletes the 'middle' iterations as the simulation progresses
-        store_last_only = self.options['modeling_options']['General']['qblade_configuration'].get('store_last_iteration_only', False)
-        
-        if store_last_only and self.qb_inumber > 1:
-            # We want to keep iteration_0. 
-            # If we are at iteration 2, we delete iteration 1. 
-            # If we are at iteration 3, we delete iteration 2, and so on.
-            prev_iteration_dir = os.path.join(self.QBLADE_runDirectory, 'iteration_' + str(self.qb_inumber - 1))
-            if os.path.exists(prev_iteration_dir):
-                import shutil
-                shutil.rmtree(prev_iteration_dir)
-                logger.info(f"Deleted previous iteration directory: {prev_iteration_dir}")
+    def save_iterations(self,summ_stats,DELs,discrete_outputs):
 
-        # Make current iteration directory
-        save_dir = os.path.join(self.QBLADE_runDirectory, 'iteration_' + str(self.qb_inumber))
+        # Make iteration directory
+        save_dir = os.path.join(self.QBLADE_runDirectory,'iteration_'+str(self.qb_inumber))
         os.makedirs(save_dir, exist_ok=True)
 
         # Save dataframes as pickles
-        sum_stats.to_pickle(os.path.join(save_dir, 'summary_stats.p'))
-        DELs.to_pickle(os.path.join(save_dir, 'DELs.p'))
+        summ_stats.to_pickle(os.path.join(save_dir,'summary_stats.p'))
+        DELs.to_pickle(os.path.join(save_dir,'DELs.p'))
+
+        # Check if we should only store the first and last iteration
+        # This logic deletes the 'middle' iterations as the simulation progresses
+        # store_last_only = self.options['modeling_options']['General']['qblade_configuration'].get('store_last_iteration_only', False)
+        
+        # if store_last_only and self.qb_inumber > 1:
+        # We want to keep iteration_0. 
+        # If we are at iteration 2, we delete iteration 1. 
+        # If we are at iteration 3, we delete iteration 2, and so on.
+        prev_iteration_dir = os.path.join(self.QBLADE_runDirectory, 'iteration_' + str(self.qb_inumber - 1))
+        if self.qb_inumber > 1 and os.path.exists(prev_iteration_dir):
+            import shutil
+            shutil.rmtree(prev_iteration_dir)
+            logger.info(f"Deleted previous iteration directory: {prev_iteration_dir}")
 
         # Save qb_vt as pickle
-        with open(os.path.join(save_dir, 'qb_vt.p'), 'wb') as f:
-            pickle.dump(self.qb_vt, f)
+        with open(os.path.join(save_dir,'qb_vt.p'), 'wb') as f:
+            pickle.dump(self.qb_vt,f)
 
         discrete_outputs['ts_out_dir'] = save_dir
 
-    def save_timeseries(self,dlc_generator, failed_sim_ids):
+    # ------------------------------------------------------------------
+    # Tower fatigue metadata helpers
+    # These methods are called only when modeling_options["TowerFatigue"]["flag"]
+    # is True.  They have no side effects when not called.
+    # ------------------------------------------------------------------
 
-        # Make iteration directory
-        save_dir = os.path.join(self.QBLADE_runDirectory,'iteration_'+str(self.qb_inumber),'timeseries')
-        os.makedirs(save_dir, exist_ok=True)
+    def _get_qblade_tower_fatigue_stations(self):
+        """Return normalized intermediate tower stations from qb_vt.
 
+        Source: self.qb_vt["Main"]["TWR"] — the same array used by
+        output_channels() to request distributed tower load channels.
+
+        Accepts the full normalized tower grid including endpoints 0.0 and
+        1.0, which is the established convention in this repository.  Endpoints
+        are stripped internally: bottom (0.0) and top (1.0) are handled by the
+        downstream channel builders using the same Bot.Constr / Top Constr
+        channels as the existing non-fatigue tower-loading workflow.
+        """
+        stations = np.asarray(self.qb_vt["Main"]["TWR"], dtype=float).ravel()
+
+        if stations.size == 0:
+            raise ValueError(
+                "Tower fatigue stations (qb_vt['Main']['TWR']) must be a "
+                "non-empty array."
+            )
+
+        if not np.all(np.isfinite(stations)):
+            raise ValueError(
+                "Tower fatigue stations (qb_vt['Main']['TWR']) contain "
+                "non-finite values."
+            )
+
+        tol = 1.0e-9
+
+        out_of_range = (stations < -tol) | (stations > 1.0 + tol)
+        if np.any(out_of_range):
+            raise ValueError(
+                "Tower fatigue stations (qb_vt['Main']['TWR']) must lie in "
+                "the closed interval [0, 1]. Values 0.0 and 1.0 are allowed "
+                "and are handled using QBlade bottom/top constraint channels. "
+                f"Out-of-range values: {stations[out_of_range].tolist()}"
+            )
+
+        stations = np.clip(stations, 0.0, 1.0)
+        stations = np.unique(stations)
+
+        # Keep only intermediate stations. Bottom and top are added separately
+        # by the TowerFatigue channel builders using the same Bot.Constr /
+        # Top Constr convention as the existing QBlade tower-loading workflow.
+        internal = stations[(stations > tol) & (stations < 1.0 - tol)]
+
+        if internal.size == 0:
+            raise ValueError(
+                "TowerFatigue requires at least one intermediate tower station "
+                "strictly between 0.0 and 1.0 in qb_vt['Main']['TWR']. "
+                "Endpoints 0.0 and 1.0 are valid but are handled separately "
+                "through QBlade bottom/top constraint channels."
+            )
+
+        return internal
+
+    def _build_qblade_tower_fatigue_required_channels(self):
+        """Return the flat list of QBlade channel names needed for tower fatigue.
+
+        The names match exactly what QBlade stores in the timeseries dicts
+        (without units — QBlade strips units from column names in the
+        timeseries data structure).
+        """
+        stations = self._get_qblade_tower_fatigue_stations()
+
+        channels = []
+        # Bottom constraint node (normalized position 0.0)
+        channels.append("Z_tb For. TWR Bot. Constr.")
+        channels.append("X_tb Mom. TWR Bot. Constr.")
+        channels.append("Y_tb Mom. TWR Bot. Constr.")
+        # Intermediate stations
+        for s in stations:
+            channels.append(f"Z_l For. TWR pos {s:.3f}")
+            channels.append(f"X_l Mom. TWR pos {s:.3f}")
+            channels.append(f"Y_l Mom. TWR pos {s:.3f}")
+        # Top constraint node (normalized position 1.0)
+        channels.append("Z_tt For. TWR Top Constr.")
+        channels.append("X_tt Mom. TWR Top Constr.")
+        channels.append("Y_tt Mom. TWR Top Constr.")
+        return channels
+
+    def _qblade_monopile_sensor_names(self):
+        """QBlade member/position suffix of each monopile sensor, mudline upwards."""
+        sensors = self.qb_vt['QBladeOcean']['SUB_Sensors']
+        return [f"SUB_member_{member-1} pos {int(i == len(sensors) - 1):.3f}"
+                for i, member in enumerate(sensors)]
+
+    def _build_qblade_monopile_fatigue_load_channels(self, z_full, mudline):
+        """Load channels for the monopile instance of TowerFatiguePostFrame.
+
+        Positions are normalized from the pile base (0) to the top (1), as for the tower.
+        QBlade has no loads for the embedded pile, so its sections are given the mudline
+        loads, as for the strength checks in get_monopile_loading.
+        """
+        mud = (mudline - z_full[0]) / (z_full[-1] - z_full[0])
+        # Clipped: round-off above 1 would make the fatigue component read metres.
+        positions = [float(np.clip(mud + s * (1.0 - mud), 0.0, 1.0)) for s in self.Z_out_QBO_mpl]
+        names = self._qblade_monopile_sensor_names()
+        if z_full[0] < mudline - 1.0e-6:
+            positions.insert(0, 0.0)
+            names.insert(0, names[0])
+
+        return [
+            {
+                "twr_sec_pos": float(pos),
+                "keys": {"Fz": f"Z_l For. {name}", "Mx": f"X_l Mom. {name}", "My": f"Y_l Mom. {name}"},
+                "scale_to_si": {"Fz": 1.0e3, "Mx": 1.0e3, "My": 1.0e3},
+                "units": {"Fz": "kN", "Mx": "kNm", "My": "kNm"},
+            }
+            for pos, name in zip(positions, names)
+        ]
+
+    def _build_qblade_tower_fatigue_load_channels(self):
+        """Return the tower_fatigue_load_channels list for TowerFatiguePostFrame.
+
+        Each entry maps one normalized tower position to the three exact QBlade
+        channel names (Fz, Mx, My) present in the saved .p timeseries files.
+
+        Positions: [0.0] + intermediate stations + [1.0].
+
+        Unit note
+        ---------
+        QBlade_wrapper.scale_channels() converts all force channels from N to kN
+        and all moment channels from Nm to kNm before the timeseries are stored in
+        the .p files.  ``scale_to_si`` carries the factor that TowerFatiguePostFrame
+        must multiply raw .p values by to obtain SI loads (N and N*m):
+
+            kN  * 1e3 = N
+            kNm * 1e3 = N*m
+
+        A future OpenFAST metadata builder should set scale_to_si to 1.0 if its
+        .p files already contain loads in N and N*m.
+        """
+        stations = self._get_qblade_tower_fatigue_stations()
+        positions = [0.0] + list(stations) + [1.0]
+
+        fz_names = (
+            ["Z_tb For. TWR Bot. Constr."]
+            + [f"Z_l For. TWR pos {s:.3f}" for s in stations]
+            + ["Z_tt For. TWR Top Constr."]
+        )
+        mx_names = (
+            ["X_tb Mom. TWR Bot. Constr."]
+            + [f"X_l Mom. TWR pos {s:.3f}" for s in stations]
+            + ["X_tt Mom. TWR Top Constr."]
+        )
+        my_names = (
+            ["Y_tb Mom. TWR Bot. Constr."]
+            + [f"Y_l Mom. TWR pos {s:.3f}" for s in stations]
+            + ["Y_tt Mom. TWR Top Constr."]
+        )
+
+        # QBlade stores forces in kN and moments in kNm.
+        # TowerFatiguePostFrame requires SI: N and N*m.
+        _scale_to_si = {"Fz": 1.0e3, "Mx": 1.0e3, "My": 1.0e3}
+        _units = {"Fz": "kN", "Mx": "kNm", "My": "kNm"}
+
+        load_channels = []
+        for pos, fz, mx, my in zip(positions, fz_names, mx_names, my_names):
+            load_channels.append({
+                "twr_sec_pos": float(pos),
+                "keys": {"Fz": fz, "Mx": mx, "My": my},
+                "scale_to_si": dict(_scale_to_si),
+                "units": dict(_units),
+            })
+        return load_channels
+
+    # ------------------------------------------------------------------
+
+    def _qblade_timeseries_channels(self):
+        """Channels kept in the saved time series; empty when no output filter is set."""
         channels_no_unit = []
         # load filter file
         qbtoweis_filter = os.path.join(os.path.dirname(self.options['opt_options']['fname_input_analysis']), self.options['modeling_options']['General']['qblade_configuration']['qbtoweis_output_filter'])
@@ -2621,7 +3911,30 @@ class QBLADELoadCases(ExplicitComponent):
             if "Time" not in channels_no_unit:
                 channels_no_unit.insert(0, "Time")
 
-        # TODO: longterm all cases should be set up using the DLC generator.
+        # When a user filter is active and TowerFatigue analysis is enabled,
+        # protect the required fatigue load channels from being filtered out.
+        # When no filter is active the full timeseries is saved anyway — no action needed.
+        if channels_no_unit and self.support_fatigue_active:
+            required = []
+            if self.tower_fatigue_active:
+                required += self._build_qblade_tower_fatigue_required_channels()
+            if self.monopile_fatigue_active:
+                required += [f"{c} {m}" for m in self._qblade_monopile_sensor_names()
+                             for c in ("Z_l For.", "X_l Mom.", "Y_l Mom.")]
+            for _ch in required:
+                if _ch not in channels_no_unit:
+                    channels_no_unit.append(_ch)
+
+        return channels_no_unit
+
+    def save_timeseries(self,chan_time, dlc_generator, failed_sim_ids):
+
+        # Make iteration directory
+        save_dir = os.path.join(self.QBLADE_runDirectory,'iteration_'+str(self.qb_inumber),'timeseries')
+        os.makedirs(save_dir, exist_ok=True)
+
+        channels_no_unit = self._qblade_timeseries_channels()
+
         if self.qb_vt['QSim']['DLCGenerator']:
             n_cases = dlc_generator.n_cases
         elif self.qb_vt['QSim']['WNDTYPE'] == 1:
@@ -2629,30 +3942,34 @@ class QBLADELoadCases(ExplicitComponent):
         else:
             n_cases = len(self.qb_vt['QSim']['MEANINF'])
             
-        succesful_cases = np.delete(range(n_cases), failed_sim_ids)
-        for i_ts in range(self.cruncher.noutputs):
-            timeseries = self.cruncher.outputs[i_ts].copy()
+        case_to_row = self._timeseries_case_row_map(chan_time, n_cases, failed_sim_ids)
+        qblade_case_names = tuple(self._qblade_case_name_to_id)
+        for case_id, i_ts in sorted(case_to_row.items()):
+            timeseries = chan_time[i_ts]
+            case_name = qblade_case_names[case_id]
+            
             # If filter is provided, filter the timeseries
             if channels_no_unit:
                 filtered_timeseries = {}
                 # Iterate over each key-value pair in the timeseries
-                for chan in channels_no_unit:
-                    if chan in timeseries.channels:
-                        filtered_timeseries[chan] = timeseries[chan]
-                    else:   
-                        logger.warning(f"Channel {chan} specified in filter file not found in timeseries, skipping this channel.")
+                for key, value in timeseries.items():
+                    # Check if the channel is in channels_no_unit
+                    if key in channels_no_unit:
+                        filtered_timeseries[key] = value  # Add matching channels to filtered_timeseries
                 # If filtered_timeseries is not empty, save it
                 if filtered_timeseries:
-                    output = AeroelasticOutput(filtered_timeseries, dlc=self.QBLADE_namingOut)
-                    output.df.to_pickle(os.path.join(save_dir, self.QBLADE_namingOut + '_' + str(succesful_cases[i_ts]) + '.p'))
+                    output = pd.DataFrame(filtered_timeseries)
+                    output.to_pickle(os.path.join(save_dir, case_name + '.p'))
+                    if self.support_fatigue_active:
+                        output.to_parquet(os.path.join(save_dir, case_name + '.parquet'), compression="zstd")
 
             # Only save the original timeseries if no filter is applied
             if not channels_no_unit:
-                # output = AeroelasticOutput(timeseries, dlc=self.QBLADE_namingOut)
-                # output.df.to_pickle(os.path.join(save_dir, self.QBLADE_namingOut + '_' + str(succesful_cases[i_ts]) + '.p'))
-                for i_ts in range(self.cruncher.noutputs):
-                    self.cruncher.outputs[i_ts].save( os.path.join(save_dir,self.QBLADE_namingOut + '_' + str(succesful_cases[i_ts]) + '.p'))
-    
+                output = pd.DataFrame(timeseries)
+                output.to_pickle(os.path.join(save_dir, case_name + '.p'))
+                if self.support_fatigue_active:
+                    output.to_parquet(os.path.join(save_dir, case_name + '.parquet'), compression="zstd")
+        
     def read_failure_log(self):
         status_file = os.path.join(self.QBLADE_runDirectory, "qblade_run_failure_log.yaml")
         if os.path.exists(status_file):
@@ -2670,10 +3987,14 @@ class QBLADELoadCases(ExplicitComponent):
 
         if iteration_key in failures and failures[iteration_key].get("failed_simulations"):
             for sim in failures[iteration_key]['failed_simulations']:
-                match = re.search(r'_(\d+)\.sim$', sim)
-                if match:
-                    failed_sim_ids.append(int(match.group(1)))
-        
+                if self._qblade_case_name_to_id:
+                    failed_sim_ids.append(self._qblade_case_id(sim))
+                else:
+                    # Preserve the legacy path when no explicit case registry exists.
+                    match = re.search(r'_(\d+)\.sim$', sim)
+                    if match:
+                        failed_sim_ids.append(int(match.group(1)))
+
         return failed_sim_ids
 
     def store_turbines(self):

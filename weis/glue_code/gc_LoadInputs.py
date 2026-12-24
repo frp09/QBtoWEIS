@@ -7,7 +7,7 @@ from rosco import discon_lib_path
 import weis.inputs as sch
 from openfast_io.FAST_reader import InputReader_OpenFAST
 from wisdem.glue_code.gc_LoadInputs import WindTurbineOntologyPython
-from weis.dlc_driver.dlc_generator    import DLCGenerator
+from weis.dlc_driver.dlc_generator    import DLCGenerator, get_dlc_label_for_aep
 from openmdao.utils.mpi import MPI
 from rosco.toolbox.inputs.validation import load_rosco_yaml
 from wisdem.inputs import load_yaml
@@ -60,6 +60,32 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
         self.set_openmdao_vectors_control()
         self.set_weis_data()
         self.set_opt_flags()
+
+    def set_opt_flags(self):
+        # WISDEM numbers the joint design variables over the active entries only, but creates one for every entry.
+        # Keep only the active ones, so that the bounds are applied to the right joints
+        joint_dvs = self.analysis_options["design_variables"]["floating"]["joints"]
+        for c in ["z_coordinate", "r_coordinate", "theta_coordinate"]:
+            joint_dvs[c] = [idv for idv in joint_dvs[c] if idv["flag"]]
+
+        super().set_opt_flags()
+
+        if not self.modeling_options["flags"]["floating"]:
+            return
+
+        joint_options = self.modeling_options["floating"]["joints"]
+        theta_dvs = joint_dvs["theta_coordinate"]
+
+        for idv in theta_dvs:
+            idx = [joint_options["name"].index(name) for name in idv["names"]]
+
+            for k in idx:
+                if not joint_options["cylindrical"][k]:
+                    raise ValueError(
+                        f"Cannot optimize theta-coordinate of {joint_options['name'][k]} because it is not a cylindrical joint"
+                    )
+
+            joint_options["design_variable_data"].append({"indices": idx, "dimension": 1})
 
     def set_weis_data(self):
 
@@ -299,9 +325,11 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
         # Initialize the DLC generator
         cut_in = self.wt_init['assembly']['cut_in_wind_speed']
         cut_out = self.wt_init['assembly']['cut_out_wind_speed']
+        ws_class = self.wt_init.get('assembly', {}).get('turbine_class', 'I')
+        wt_class = self.wt_init.get('assembly', {}).get('turbulence_class', 'B')
         metocean = self.modeling_options['DLC_driver']['metocean_conditions']
         dlc_driver_options = self.modeling_options['DLC_driver']
-        dlc_generator = DLCGenerator(cut_in, cut_out, dlc_driver_options=dlc_driver_options, metocean=metocean)
+        dlc_generator = DLCGenerator(cut_in, cut_out, wind_speed_class=ws_class, wind_turbulence_class=wt_class, dlc_driver_options=dlc_driver_options, metocean=metocean)
         # Generate cases from user inputs
         for i_DLC in range(len(DLCs)):
             DLCopt = DLCs[i_DLC]
@@ -309,13 +337,12 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
             dlc_generator.generate(DLCopt['DLC'], DLCopt)
         self.modeling_options['DLC_driver']['n_cases'] = dlc_generator.n_cases
         
-        # Determine wind speeds that will be used to calculate AEP (using DLC AEP or 1.1)
+        # Determine wind speeds that will be used to calculate AEP.
+        # Prefer the dedicated AEP DLC, but allow operating DLC fallbacks when
+        # users intentionally estimate AEP from those cases.
         DLCs = [i_dlc['DLC'] for i_dlc in self.modeling_options['DLC_driver']['DLCs']]
-        if 'AEP' in DLCs:
-            DLC_label_for_AEP = 'AEP'
-        else:
-            DLC_label_for_AEP = '1.1'
-        dlc_aep_ws = [c.URef for c in dlc_generator.cases if c.label == DLC_label_for_AEP]
+        DLC_label_for_AEP = get_dlc_label_for_aep(DLCs)
+        dlc_aep_ws = [c.URef for c in dlc_generator.cases if c.label == DLC_label_for_AEP] if DLC_label_for_AEP else []
         self.modeling_options['DLC_driver']['n_ws_aep'] = len(np.unique(dlc_aep_ws))
 
         # TMD modeling
@@ -390,6 +417,7 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
         if self.modeling_options['flags']['control']:
             self.wt_init['control']['pitch']['omega_pc'] = wt_opt['tune_rosco_ivc.omega_pc']
             self.wt_init['control']['pitch']['zeta_pc']  = wt_opt['tune_rosco_ivc.zeta_pc']
+            self.wt_init['control']['pitch']['ps_angles_pc'] = wt_opt['tune_rosco_ivc.ps_angles_pc']   #FP
             self.wt_init['control']['torque']['omega_vs'] = float(wt_opt['tune_rosco_ivc.omega_vs'])
             self.wt_init['control']['torque']['zeta_vs']  = float(wt_opt['tune_rosco_ivc.zeta_vs'])
             self.wt_init['control']['pitch']['Kp_float']  = float(wt_opt['tune_rosco_ivc.Kp_float'])

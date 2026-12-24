@@ -8,12 +8,12 @@ design_variables:
     joints:
       z_coordinate:
           - names: [main_keel, col1_keel, col2_keel, col3_keel]
-            flag: True
+            flag: False
             lower_bound: -50
             upper_bound: -20
       r_coordinate:
           - names: [col1_keel, col1_freeboard, col2_keel, col2_freeboard, col3_keel, col3_freeboard]
-            flag: True
+            flag: False
             lower_bound: 35
             upper_bound: 75   
     members:
@@ -37,7 +37,7 @@ constraints:
 
 driver:
   optimization:
-    flag: True
+    flag: False
     tol: 1.e-3            # Optimality tolerance
     max_iter: 5           # Maximum number of iterations (SLSQP)
     solver: LN_COBYLA     # Optimization solver. Other options are 'SLSQP' - 'CONMIN'

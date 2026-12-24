@@ -13,6 +13,20 @@ from rosco.toolbox import __version__ as rosco_version
 
 logger = logging.getLogger("wisdem/weis")
 
+
+def get_dlc_label_for_aep(dlc_labels):
+    """
+    Return the preferred DLC label to use for AEP-style power curve estimation.
+
+    Preference order is the dedicated AEP DLC first, then operating DLCs that can
+    still provide a usable wind-speed sweep when AEP is not available. If none of
+    those are present, use Custom when available.
+    """
+    for label in ['AEP', '1.1', '1.3', '1.6', 'Custom']:
+        if label in dlc_labels:
+            return label
+    return None
+
 # TODO: not sure where this should live, so it's a global for now
 # This is a global that we copy into the DLC_Driver class as an attribute
 # Could it be an input yaml?
@@ -51,6 +65,7 @@ openfast_input_map = {
     'wave_height': ("SeaState","WaveHs"),
     'wave_period': ("SeaState","WaveTp"),
     'wave_direction': ("SeaState","WaveDir"),
+    'wave_heading': ("SeaState","WaveDir"),
     'wave_gamma': ("SeaState","WavePkShp"),
     'wave_seed': ("SeaState","WaveSeed1"),
     'wave_kinfile': ("SeaState","WvKinFile"),
@@ -153,6 +168,8 @@ qblade_input_map = {
     'wave_height': ("QBladeOcean","SIGHEIGHT"),
     'wave_period': ("QBladeOcean","PEAKPERIOD"),
     'WaveHd': ("QBladeOcean","DIRMEAN"),
+    'wave_direction': ("QBladeOcean","DIRMEAN"),
+    'wave_heading': ("QBladeOcean","DIRMEAN"),
     'WaveGamma': ("QBladeOcean","GAMMA"), # check this
     'wave_seed': ("QBladeOcean","RANDSEED"),
 
@@ -419,6 +436,30 @@ class DLCGenerator(object):
         wave_gamma = self.get_wave_gamma(options)
         wave_heading = self.get_wave_heading(options)
         probability = self.get_probability(options)
+        is_custom = options.get('label') == 'Custom' or options.get('DLC') == 'Custom'
+
+        if is_custom:
+            n_rows = len(wind_speeds_indiv)
+            if len(probability) != n_rows:
+                raise Exception("Custom DLC probabilities must have the same length as the lookup-table wind speeds")
+            prob_sum = sum(probability)
+            if prob_sum <= 0.0:
+                raise Exception("Custom DLC probabilities must have a positive sum")
+            if abs(prob_sum - 1.) > 1.e-3:
+                logger.warning(f"WARNING: Custom DLC probabilities sum to {prob_sum:.6f}, not 1.0. Fatigue weighting will use the provided partial probability mass.")
+            if len(wind_speed) % n_rows != 0:
+                raise Exception("Custom DLC wind speeds could not be expanded evenly across seeds")
+
+            n_repeat = int(len(wind_speed) / n_rows)
+            probability = np.repeat(probability / n_repeat, n_repeat)
+            if len(wave_height) == n_rows:
+                wave_height = np.repeat(wave_height, n_repeat)
+            if len(wave_period) == n_rows:
+                wave_period = np.repeat(wave_period, n_repeat)
+            if len(wave_gamma) == n_rows:
+                wave_gamma = np.repeat(wave_gamma, n_repeat)
+            if len(wave_heading) == n_rows:
+                wave_heading = np.repeat(wave_heading, n_repeat)
 
         if len(wind_seed) > 1 and len(wind_seed) != len(wind_speed):
             raise Exception("The vector of wind_seed must have either length=1 or the same length of wind speeds")
@@ -435,8 +476,9 @@ class DLCGenerator(object):
         if len(probability) > 1 and len(probability) != len(wind_speed):
             raise Exception("The vector of probability must have either length=1 or the same length of wind speeds")
 
-        # Probability will need to be re-normalized in most cases
-        probability /= sum(probability)
+        # Probability will need to be re-normalized in most cases, Custom DLCs keep the probability mass of their table
+        if not is_custom:
+            probability /= sum(probability)
         
         metocean_case_info = {}
         metocean_case_info['wind_speed'] = wind_speed
@@ -593,7 +635,7 @@ class DLCGenerator(object):
         Will use met_options as an input and modify that dict
         sea_state can be normal, severe
         '''
-        allowed_sea_states = ['normal','severe','50-year','1-year']
+        allowed_sea_states = ['normal','severe','50-year','1-year','custom']
         if sea_state not in allowed_sea_states:
             raise Exception(f'Selected sea state of {sea_state} is not in allowed_sea_states: {allowed_sea_states}')
         
@@ -614,6 +656,8 @@ class DLCGenerator(object):
             wind_speed_table = [50.]
             wave_height_table = self.wave_height1
             wave_period_table = self.wave_period1
+        elif sea_state == 'custom':
+            return
 
 
         # If the user has not defined Hs (wave_height in modopts) and Tp (wave_period in modopts), apply the metocean conditions defined by the table
@@ -765,11 +809,13 @@ class DLCGenerator(object):
                     case_inputs_openfast[openfast_input] = {'vals': comb_options[generic_input], 'group': i_group}
 
         return case_inputs_openfast
-    
+
     def map_generic_to_qblade(self,generic_case_inputs, comb_options):
         case_inputs_qblade = {}
         for i_group, generic_case_group in enumerate(generic_case_inputs):
             for generic_input in generic_case_group:
+                if generic_input in ['probability', 'bin_ID']:  # only used in the post-processing
+                    continue
 
                 if generic_input not in self.qblade_input_map.keys():
                     raise Exception(f'The input {generic_input} does not map to a QBlade input key in qblade_input_map')
@@ -808,7 +854,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append([])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -846,7 +892,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append([])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -942,7 +988,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append([])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -978,7 +1024,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append(['ua_mod'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign','azimuth_init']) # group 2: 
         generic_case_inputs.append(['direction']) # group 3: 
 
@@ -1010,7 +1056,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append([])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2: 
         generic_case_inputs.append(['direction']) # group 3: 
         generic_case_inputs.append(['shear']) # group 4: 
@@ -1039,7 +1085,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append(['wake_mod','wave_model'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1068,7 +1114,7 @@ class DLCGenerator(object):
         generic_case_inputs = []
 
         generic_case_inputs.append(['wake_mod','wave_model','genfault_time'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['azimuth_init']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1113,7 +1159,7 @@ class DLCGenerator(object):
             raise Exception('yawfault or pitchfault for at least one blade must be set for dlc 2.2')
 
         generic_case_inputs.append(group0)  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['azimuth_init']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1147,7 +1193,7 @@ class DLCGenerator(object):
         generic_case_inputs = []
         
         generic_case_inputs.append(['wake_mod','wave_model','genfault_time'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['azimuth_init']) # group 2
         generic_case_inputs.append(['gust_wait_time']) # group 2
 
@@ -1196,7 +1242,7 @@ class DLCGenerator(object):
             raise Exception('genfault, yawfault or pitchfault for at least one blade must be set for dlc 2.4')
 
         generic_case_inputs.append(group0)  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['azimuth_init']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1299,7 +1345,7 @@ class DLCGenerator(object):
                 "SU_LoadHoldDuration",
             ]
         )  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['gust_wait_time'])  # group 1
       
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1352,7 +1398,7 @@ class DLCGenerator(object):
                 "SU_LoadHoldDuration",
             ]
         )  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['direction']) # group 2
       
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1400,7 +1446,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append(group0)  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
       
         self.generate_cases(generic_case_inputs,dlc_options)
 
@@ -1449,7 +1495,7 @@ class DLCGenerator(object):
 
         generic_case_inputs = []
         generic_case_inputs.append(group0)  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['gust_wait_time']) # group 2
       
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1490,7 +1536,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append(['shutdown_time','wake_mod','wave_model','final_blade_pitch'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['azimuth_init']) # group 2
       
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1532,7 +1578,7 @@ class DLCGenerator(object):
         generic_case_inputs = []
         generic_case_inputs.append(['wake_mod','wave_model','pitch_initial',
                                     'rot_speed_initial','TTFAdisp_initial','shutdown_time','final_blade_pitch'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
       
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1576,7 +1622,7 @@ class DLCGenerator(object):
         generic_case_inputs = []
         generic_case_inputs.append(['wake_mod','wave_model','pitch_initial',
                                     'rot_speed_initial','TTFAdisp_initial','shutdown_time','final_blade_pitch'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
       
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -1616,7 +1662,7 @@ class DLCGenerator(object):
         generic_case_inputs = []
         generic_case_inputs.append(['wake_mod','wave_model','pitch_initial',
                                     'rot_speed_initial','TTFAdisp_initial','shutdown_time','final_blade_pitch'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         # This function does the rest and generates the individual cases for each DLC
@@ -1663,7 +1709,7 @@ class DLCGenerator(object):
         generic_case_inputs = []
         generic_case_inputs.append(['wake_mod','wave_model','pitch_initial',
                                     'rot_speed_initial','TTFAdisp_initial','shutdown_time','final_blade_pitch'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         # This function does the rest and generates the individual cases for each DLC
@@ -1722,7 +1768,7 @@ class DLCGenerator(object):
 
 
         generic_case_inputs.append(group0)  
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         # This function does the rest and generates the individual cases for each DLC
@@ -1788,7 +1834,7 @@ class DLCGenerator(object):
 
         generic_case_inputs = []
         generic_case_inputs.append(group0)  
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         # This function does the rest and generates the individual cases for each DLC
@@ -1826,7 +1872,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append([])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
         generic_case_inputs.append(['mooring_failureid','mooring_failuretension','mooring_failurepoint','mooring_failureline','mooring_failuretime']) # group 2
 
@@ -1863,7 +1909,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append([])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
         generic_case_inputs.append(['mooring_failureid','mooring_failuretension','mooring_failurepoint','mooring_failureline','mooring_failuretime']) # group 2
 
@@ -1906,7 +1952,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append([])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
         generic_case_inputs.append(['mooring_failureid','mooring_failuretension','mooring_failurepoint','mooring_failureline','mooring_failuretime']) # group 2
 
@@ -1948,7 +1994,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append([])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed','wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
         generic_case_inputs.append(['mooring_failureid','mooring_failuretension','mooring_failurepoint','mooring_failureline','mooring_failuretime']) # group 2
 
@@ -1976,7 +2022,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append(['wake_mod','wave_model'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign','wind_heading']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -2032,7 +2078,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append(group0)  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -2081,7 +2127,7 @@ class DLCGenerator(object):
         # These options should be the same length and we will generate a matrix of all cases
         generic_case_inputs = []
         generic_case_inputs.append(['wake_mod','wave_model'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -2168,7 +2214,7 @@ class DLCGenerator(object):
             ] + step_case_inputs)  # group 0, (usually constants) turbine variables, DT, aero_modeling
 
         # Don't need wind/waves/yaw
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
 
         # This function does the rest and generates the individual cases for each DLC
         self.generate_cases(generic_case_inputs,dlc_options)
@@ -2247,7 +2293,7 @@ class DLCGenerator(object):
             ])  # group 0, (usually constants) turbine variables, DT, aero_modeling
         
         # Don't need wind/waves/yaw
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, should be length 1 for this DLC
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, should be length 1 for this DLC
         generic_case_inputs.append(['excursion_load']) # group 2, load excursions
 
         # This function does the rest and generates the individual cases for each DLC
@@ -2278,7 +2324,7 @@ class DLCGenerator(object):
         # The options in each group should have the same length
         generic_case_inputs = []
         generic_case_inputs.append(['total_time','transient_time','wake_mod','wave_model'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed','user_btsfilename']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed','user_btsfilename']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign','wind_heading']) # group 2
 
         # This function does the rest and generates the individual cases for each DLC
@@ -2315,13 +2361,56 @@ class DLCGenerator(object):
         # The options in each group should have the same length
         generic_case_inputs = []
         generic_case_inputs.append(['total_time','transient_time','wake_mod','wave_model'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['wave_kinfile']) 
         generic_case_inputs.append(['wave_direction']) 
 
         # This function does the rest and generates the individual cases for each DLC
         self.generate_cases(generic_case_inputs,dlc_options)
     
+    def generate_Custom(self, dlc_options):
+        # User-defined fatigue load cases from a joint metocean probability table
+
+        # Get default options
+        dlc_options.update(self.default_options)
+
+        # DLC Specific options:
+        dlc_options['label'] = 'Custom'
+        dlc_options['sea_state'] = 'custom'
+        dlc_options['IEC_WindType'] = 'NTM'
+        dlc_options['PSF'] = 1.
+        dlc_options['wave_model'] = dlc_options.get('wave_model',2)
+
+        # Custom DLCs require explicit lookup-table sea states and probabilities
+        dlc_options.setdefault('turbine_status', 'operating')
+        if 'probabilities' in dlc_options:  # name of this input before WEIS 2
+            dlc_options['probability'] = dlc_options.pop('probabilities')
+        for key in ['wind_speed', 'wave_height', 'wave_period', 'wave_heading', 'probability']:
+            if len(dlc_options[key]) == 0:
+                raise Exception(f'Custom DLC requires {key} to be defined')
+
+        # Set yaw_misalign, else default
+        if 'yaw_misalign' in dlc_options:
+            dlc_options['yaw_misalign'] = dlc_options['yaw_misalign']
+        else: # default
+            dlc_options['yaw_misalign'] = [0]
+
+        # Keep the lookup-table columns coupled in the metocean group
+        generic_case_inputs = []
+        generic_case_inputs.append(['wake_mod','wave_model'])
+
+        # Parked options: a Custom DLC can describe the time the turbine spends parked (turbine_status in the modeling options)
+        if dlc_options['turbine_status'] != 'operating':
+            dlc_options['wake_mod'] = 0
+            dlc_options['pitch_initial'] = 90.
+            dlc_options['rot_speed_initial'] = 0.
+            generic_case_inputs[0] += ['pitch_initial','rot_speed_initial']
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period','wave_heading',
+                                    'wind_seed','wave_seed','probability'])
+        generic_case_inputs.append(['yaw_misalign'])
+
+        self.generate_cases(generic_case_inputs,dlc_options)
+
     def generate_new_dlc(self,dlc_options):
         # Describe the new design load case
 
@@ -2345,7 +2434,7 @@ class DLCGenerator(object):
         # The options in each group should have the same length
         generic_case_inputs = []
         generic_case_inputs.append(['wake_mod','wave_model'])  # group 0, (usually constants) turbine variables, DT, aero_modeling
-        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
+        generic_case_inputs.append(['wind_speed','wave_height','wave_period', 'wave_heading', 'wind_seed', 'wave_seed']) # group 1, initial conditions will be added here, define some method that maps wind speed to ICs and add those variables to this group
         generic_case_inputs.append(['yaw_misalign']) # group 2
 
         # This function does the rest and generates the individual cases for each DLC

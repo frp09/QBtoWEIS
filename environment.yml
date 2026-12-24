@@ -25,12 +25,16 @@ dependencies:
   - pyhams>=1.3
   - pyvista
   #- pyoptsparse
+  - pydoe
+  - pyarrow
   - rosco==2.10.5
   - trimesh
   - windio==2.1.1
   - wisdem==4.3.0  # keep in step with the WEIS glue code
   - pip:
     - control
+    - fatpack>=0.8.1
+    - jenn
     - dash-vtk
     - dearpygui
     - smt

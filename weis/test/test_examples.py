@@ -1,6 +1,6 @@
 import os
 import unittest
-from weis.test.utils import execute_script
+from weis.test.utils import example_test
 from weis import weis_main
 
 # Run for each push on all platforms (choose one from each example directory)
@@ -43,6 +43,7 @@ extra_scripts = [
 # 07_postprocessing_notebooks are also tested separately
 
 class TestExamples(unittest.TestCase):
+    """Each example is a separate test; failures do not hide later examples."""
 
     def test_model_only(self):
         # TEST_RUN will reduce the number and duration of simulations
@@ -68,26 +69,16 @@ class TestExamples(unittest.TestCase):
             self.assertTrue(True)
         except:
             self.assertEqual("model_only", "Success")
-        
-        
-    def test_skinny(self):
-        for ks,s in enumerate(skinny_scripts):
-            with self.subTest(f"Running: {s}", i=ks):
-                try:
-                    execute_script(s)
-                    self.assertTrue(True)
-                except:
-                    self.assertEqual(s, "Success")
 
-    @unittest.skipUnless("RUN_EXHAUSTIVE" in os.environ, "exhaustive on pull request only")
-    def test_extra_scripts(self):
-        for ks,s in enumerate(extra_scripts):
-            with self.subTest(f"Running: {s}", i=ks):
-                try:
-                    execute_script(s)
-                    self.assertTrue(True)
-                except:
-                    self.assertEqual(s, "Success")
+
+for group, scripts in [("skinny", skinny_scripts), ("exhaustive", extra_scripts)]:
+    for index, script in enumerate(scripts):
+        case_test = example_test(script)
+        if group == "exhaustive":
+            case_test = unittest.skipUnless("RUN_EXHAUSTIVE" in os.environ,
+                                       "exhaustive on pull request only")(case_test)
+        name = f"test_{group}_{index:02d}_{script.replace('/', '_')}"
+        setattr(TestExamples, name, case_test)
 
 if __name__ == "__main__":
     unittest.main()

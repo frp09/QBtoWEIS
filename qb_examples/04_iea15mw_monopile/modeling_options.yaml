@@ -135,12 +135,12 @@ QBlade:
         BEMSPEEDUP: 30
     QBladeOcean:
         override_morison_coefficients: True
-        HydroCdN: 1.0
-        HydroCaN: 1.0
-        HydroCpN: 0.0
-        HydroCdA: 1.6
-        HydroCaA: 1.0
-        HydroCpA: 0.0
+        HydroCdN: {monopile: [1.0, 1.0]}
+        HydroCaN: {monopile: [1.0, 1.0]}
+        HydroCpN: {monopile: [0.0, 0.0]}
+        HydroCdA: {monopile: [1.6, 1.6]}
+        HydroCaA: {monopile: [1.0, 1.0]}
+        HydroCpA: {monopile: [0.0, 0.0]}
         MCFC: 1
         IsBuoy: 1
 

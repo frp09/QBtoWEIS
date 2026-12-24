@@ -74,7 +74,29 @@ properties:
                     description: Ensure that equilibrium point of the TMD is at `location` by offseting the location based on the spring constant
                     type: boolean
                     default: True
-
+    components:
+        properties:
+            floating_platform:
+                properties:
+                    members:
+                        items:
+                            properties:
+                                CaEnd:
+                                    type: array
+                                    description: Axial added mass coefficients of the two member ends, used by RAFT and QBladeOcean
+                                    items:
+                                        type: number
+                                        minimum: 0.0
+                                    minItems: 2
+                                    maxItems: 2
+                                CdEnd:
+                                    type: array
+                                    description: Axial drag coefficients of the two member ends, used by RAFT and QBladeOcean
+                                    items:
+                                        type: number
+                                        minimum: 0.0
+                                    minItems: 2
+                                    maxItems: 2
 
 
 

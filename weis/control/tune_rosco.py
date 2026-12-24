@@ -11,6 +11,7 @@ from rosco.toolbox.inputs.validation import load_rosco_yaml
 from rosco.toolbox.linear.robust_scheduling import rsched_driver
 from rosco.toolbox.utilities import list_check, DISCON_dict
 import numpy as np
+from scipy.interpolate import interp1d
 from openmdao.api import ExplicitComponent, Group
 from wisdem.ccblade.ccblade import CCAirfoil, CCBlade
 from wisdem.inputs import load_yaml
@@ -172,8 +173,12 @@ class TuneROSCO(ExplicitComponent):
             n_PC = 1
         else:
             n_PC = len(rosco_init_options['U_pc'])
+        n_PS = len(rosco_init_options['ps_angles_pc'])
+        if rosco_init_options['U_ps'] and len(rosco_init_options['U_ps']) != n_PS:
+            raise Exception('U_ps and ps_angles_pc must have the same length')
         self.add_input('zeta_pc',           val=np.zeros(n_PC),                                 desc='Pitch controller damping ratio')
         self.add_input('omega_pc',          val=np.zeros(n_PC),        units='rad/s',           desc='Pitch controller natural frequency')
+        self.add_input('ps_angles_pc',      val=np.zeros(n_PS),        units='rad',             desc='Minimum pitch saturation angle')  #FP
         self.add_input('stability_margin',  val=0.0,                                            desc='Maximum stability margin for robust scheduling')
         self.add_input('omega_pc_max',      val=0.0,                                            desc='Maximum allowable omega margin for robust scheduling')
         self.add_input('twr_freq',          val=0.0,        units='Hz',                         desc='Tower natural frequency')
@@ -200,6 +205,7 @@ class TuneROSCO(ExplicitComponent):
         self.add_output('PC_GS_Kp',         val=np.zeros(rosco_init_options['PC_GS_n']), units='s',   desc='Gain-schedule table: pitch controller kp gains')
         self.add_output('PC_GS_Ki',         val=np.zeros(rosco_init_options['PC_GS_n']),              desc='Gain-schedule table: pitch controller ki gains')
         self.add_output('Fl_Kp',            val=0.0,            desc='Floating feedback gain')
+        self.add_output('PS_BldPitchMin',   val=np.zeros(rosco_init_options['WS_GS_n']),        units='rad',             desc='Minimum pitch saturation angle')  #FP
 
         # self.add_output('VS_Rgn2K',     val=0.0, units='N*m/(rad/s)**2',      desc='Generator torque constant in Region 2 (HSS side), [N-m/(rad/s)^2]')
 
@@ -211,6 +217,7 @@ class TuneROSCO(ExplicitComponent):
         # Add control tuning parameters to dictionary
         rosco_init_options['omega_pc']    = inputs['omega_pc'].tolist()
         rosco_init_options['zeta_pc']     = inputs['zeta_pc'].tolist()
+        rosco_init_options['ps_angles_pc']= inputs['ps_angles_pc'].tolist()
         rosco_init_options['omega_vs']    = float(inputs['omega_vs'][0])
         rosco_init_options['zeta_vs']     = float(inputs['zeta_vs'][0])
         if rosco_init_options['Flp_Mode'] > 0:
@@ -372,6 +379,17 @@ class TuneROSCO(ExplicitComponent):
         # Tune Controller!
         controller.tune_controller(WISDEM_turbine)
 
+        # A user-defined schedule U_ps, ps_angles_pc overwrites the minimum pitch saturation of PS_Mode
+        if rosco_init_options['U_ps']:
+            U_ps, ps_angles_pc = rosco_init_options['U_ps'], rosco_init_options['ps_angles_pc']
+            if len(U_ps) == 1:
+                controller.ps_min_bld_pitch = ps_angles_pc[0] * np.ones(len(controller.v))
+            elif rosco_init_options['interp_type'] == 'sigma':
+                controller.ps_min_bld_pitch = ROSCO_controller.multi_sigma(controller.v, U_ps, ps_angles_pc)
+            else:
+                f_ps = interp1d(U_ps, ps_angles_pc, kind=rosco_init_options['interp_type'], bounds_error=False, fill_value='extrapolate')
+                controller.ps_min_bld_pitch = f_ps(controller.v)
+
         # DISCON Parameters
         ROSCO_input = DISCON_dict(WISDEM_turbine,controller)
 
@@ -408,6 +426,8 @@ class TuneROSCO(ExplicitComponent):
         # outputs['VS_Rgn2K']     = controller.vs_rgn2K
         outputs['VS_Kp'] = controller.vs_gain_schedule.Kp[0]
         outputs['VS_Ki'] = controller.vs_gain_schedule.Ki[0]
+
+        outputs['PS_BldPitchMin'] = controller.ps_min_bld_pitch  #FP - connected to existing variable
  
 class Cp_Ct_Cq_Tables(ExplicitComponent):
     def initialize(self):

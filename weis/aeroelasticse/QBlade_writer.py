@@ -16,6 +16,7 @@ and may not be used without authorization.
 
 import os
 import copy
+import shutil
 import random
 import time
 import operator
@@ -185,13 +186,45 @@ class InputWriter_QBlade(object):
         object_length = 60
         keyword_length = 15
 
+        def checkPlr(alpha, cl, cd, cm, polar_idx, tab_idx):
+
+            # helper function to perfrom final "cleanup" of airfoil data
+            
+            if alpha[0] != -180.:
+                print(f'Airfoil {polar_idx}, tab {tab_idx}: min AoA != -180°, fixing.')
+                alpha[0] = -180.
+            if alpha[-1] != 180.:
+                print(f'Airfoil {polar_idx}, tab {tab_idx}: max AoA != 180°, fixing.')
+                alpha[-1] = 180.
+            if cl[0] != cl[-1]:
+                cl[0] = cl[-1]
+            if cd[0] != cd[-1]:
+                cd[0] = cd[-1]
+            if cm[0] != cm[-1]:
+                cm[0] = cm[-1]
+
+            if self.qb_vt['Aero']['InCol_Cm'] == 0:
+                cm = np.zeros_like(cl)
+
+            return alpha, cl, cd, cm
+
         for polar in range(self.qb_vt['Aero']['NumPlrFiles']):
             self.qb_vt['Aero']['PlrNames'][polar] = os.path.join('Aero', self.QBLADE_namingOut + '_polar_%02d.plr'%polar)
             plr_file = os.path.join(self.turbine_directory, self.qb_vt['Aero']['PlrNames'][polar])
             
             with open(plr_file, 'w') as f:
                 
-                tab = 0 # for now only one airfoil table 
+                # for now function assumes that different tabs are related to different REynolds numbers only. 
+                # no testing if the airfoil tables are related to other custom properties
+
+                n_tabs = len(self.qb_vt['Aero']['af_data'][polar])
+
+                Re_list = [
+                    self.qb_vt['Aero']['af_data'][polar][tab]['Re']
+                    for tab in range(len(self.qb_vt['Aero']['af_data'][polar]))
+                ]
+
+                Re_str = ' '.join(['{: .6e}'.format(Re) for Re in Re_list])
 
                 f.write('---------------------------------------- Polar file generated with WEIS QBlade API ----------------------------------\n\n')
                 f.write('---------------------------------------- Object Names ----------------------------------\n')
@@ -202,47 +235,58 @@ class InputWriter_QBlade(object):
                 f.write('---------------------------------------- Parameters ----------------------------------\n')
                 f.write(f"{self.qb_vt['Aero']['rthick'][polar]*100.:<{object_length}}{' THICKNESS':<{keyword_length}} - the thickness of the corresponding airfoil\n")
                 f.write(f"{0:<{object_length}}{' ISDECOMPOSED':<{keyword_length}} - is the polar decomposed (add Cl_Sep, Cl_att and f_st columns)\n") # for now not possible
-                f.write(f"{'REYNOLDS            '}{'{: .6e}'.format(self.qb_vt['Aero']['af_data'][polar][tab]['Re']):<{20}} - the Reynolds number for the imported polar\n") # for now only one is possible not possible
-                # f.write(f"{str(self.qb_vt['Aero']['airfoils_Re']):<{object_length}}{' REYNOLDS':<{keyword_length}} - the list of Reynolds numbers for the imported polars)\n")
+                f.write(f"{'REYNOLDS':<{object_length}}{Re_str} - Reynolds numbers for the imported polars\n")
                 f.write('\n')
 
                 f.write('---------------------------------------- Polar Data ----------------------------------\n')
-                f.write('AOA [deg]        CL [-]          CD [-]          CM [-]\n')
-                polar_map = [self.qb_vt['Aero']['InCol_Alfa'], self.qb_vt['Aero']['InCol_Cl'], self.qb_vt['Aero']['InCol_Cd'], self.qb_vt['Aero']['InCol_Cm']]
-                # polar_map.remove(0)
-                polar_map = [i-1 for i in polar_map]
 
                 
-                alpha = np.asarray(self.qb_vt['Aero']['af_data'][polar][tab]['Alpha'])
-                cl = np.asarray(self.qb_vt['Aero']['af_data'][polar][tab]['Cl'])
-                cd = np.asarray(self.qb_vt['Aero']['af_data'][polar][tab]['Cd'])
-                cm = np.asarray(self.qb_vt['Aero']['af_data'][polar][tab]['Cm'])
+                alpha_ref = np.asarray(self.qb_vt['Aero']['af_data'][polar][0]['Alpha'])
+                CL_all = []
+                CD_all = []
+                CM_all = []
 
-                if alpha[0] != -180.:
-                    print('Airfoil number ' + str(polar) + ' tab number ' + str(tab) + ' has the min angle of attack different than -180 deg, and equal to ' + str(alpha[0]) + ' deg. This is changed to -180 deg now.')
-                    alpha[0] = -180.
-                if alpha[-1] != 180.:
-                    print('Airfoil number ' + str(polar) + ' tab number ' + str(tab) + ' has the max angle of attack different than 180 deg, and equal to ' + str(alpha[0]) + ' deg. This is changed to 180 deg now.')
-                    alpha[-1] = 180.
-                if cl[0] != cl[-1]:
-                    print('Airfoil number ' + str(polar) + ' tab number ' + str(tab) + ' has the lift coefficient different between +-180 deg. This is changed to be the same now.')
-                    cl[0] = cl[-1]
-                if cd[0] != cd[-1]:
-                    print('Airfoil number ' + str(polar) + ' tab number ' + str(tab) + ' has the drag coefficient different between +-180 deg. This is changed to be the same now.')
-                    cd[0] = cd[-1]
-                if cm[0] != cm[-1]:
-                    print('Airfoil number ' + str(polar) + ' tab number ' + str(tab) + ' has the moment coefficient different between +-180 deg. This is changed to be the same now.')
-                    cm[0] = cm[-1]
+                for itab in range(n_tabs):
 
-                if self.qb_vt['Aero']['InCol_Cm'] == 0:
-                    cm = np.zeros_like(cl)
+                    alpha_tab = np.asarray(self.qb_vt['Aero']['af_data'][polar][itab]['Alpha'])
+                    cl = np.asarray(self.qb_vt['Aero']['af_data'][polar][itab]['Cl'])
+                    cd = np.asarray(self.qb_vt['Aero']['af_data'][polar][itab]['Cd'])
+                    cm = np.asarray(self.qb_vt['Aero']['af_data'][polar][itab]['Cm'])
 
-                polar = np.column_stack((alpha, cl, cd, cm))
-                polar = polar[:,polar_map]
+                    # Interpolate onto reference AoA if needed
+                    if not np.array_equal(alpha_tab, alpha_ref):
+                        cl = np.interp(alpha_ref, alpha_tab, cl)
+                        cd = np.interp(alpha_ref, alpha_tab, cd)
+                        cm = np.interp(alpha_ref, alpha_tab, cm)
 
-                for row in polar:
-                    f.write(' '.join(['{: .8e}'.format(val) for val in row])+'\n') 
+                    alpha_chk, cl, cd, cm = checkPlr(alpha_ref.copy(), cl, cd, cm, polar, itab)                                                                                  
 
+                    if itab == 0:
+                        alpha_ref = alpha_chk
+
+                    CL_all.append(cl)
+                    CD_all.append(cd)
+                    CM_all.append(cm)
+
+                # Start with AoA
+                polar_matrix = [alpha_ref]
+
+                # Append CL, CD, CM for each Reynolds
+                for itab in range(n_tabs):
+                    polar_matrix.extend([CL_all[itab], CD_all[itab], CM_all[itab]])
+
+                # Convert to (n_alpha, n_columns)
+                polar_matrix = np.column_stack(polar_matrix)
+
+                header = f"{'AOA [deg]':>12}"
+                for Re in Re_list:
+                    header += f"{'CL [-]':>14}{'CD [-]':>14}{'CM [-]':>14}"
+
+                f.write(header + '\n')
+
+                for row in polar_matrix:
+                    f.write(' '.join(['{: .8e}'.format(val) for val in row]) + '\n')
+                
     def write_main_file(self):
         # Write main file
         # self.write_qblade_input()
@@ -374,7 +418,10 @@ class InputWriter_QBlade(object):
             f.write(f"{str(self.qb_vt['Tower']['DISC']):<{object_lenght}}DISC \n")
             f.write('\n')
 
-            # TODO AddMasses
+            if 'ADDMASS' in self.qb_vt['Tower']:
+                position, mass, *inertia = self.qb_vt['Tower']['ADDMASS']
+                f.write(f"ADDMASS_{position:.8f} {mass:.8e} {' '.join(f'{value:.8e}' for value in inertia)}\n\n")
+
             f.write('LENFRACT_[-]    MASSD_[kg/m]    EIx_[N.m^2]     EIy_[N.m^2]     EA_[N]          GJ_[N.m^2]      GA_[N]          STRPIT_[deg]    KSX_[-]'
                     '         KSY_[-]         RGX_[-]         RGY_[-]         XCM_[-]         YCM_[-]         XCE_[-]         YCE_[-]         XCS_[-]         YCS_[-]'
                     '         DIA_[m]         CD_[-]''\n')
@@ -432,6 +479,11 @@ class InputWriter_QBlade(object):
             f.write(f"{str(self.qb_vt['Blade']['DISCTYPE']):<{object_lenght}}DISCTYPE 0-LINEAR; 1-COSINE; 2-STRUCT; 3-AERO \n")
             f.write(f"{str(self.qb_vt['Blade']['DISC']):<{object_lenght}}DISC \n")
             f.write('\n')
+
+            if 'ADDMASS' in self.qb_vt['Blade']:
+                position, mass, inertia = self.qb_vt['Blade']['ADDMASS']
+                # Equivalent 1D blade: zero inertia about the local spanwise Z axis.
+                f.write(f"ADDMASS_{position:.8f} {mass:.8e} {inertia:.8e} {inertia:.8e} 0.0 0.0 0.0 0.0\n\n")
 
             f.write('LENFRACT_[-]  XCB_[-]       YCB_[-]       PITCH_[deg]   K11_[N]       K12_[N]       K13_[N]       K14_[Nm]      K15_[Nm]      K16_[Nm]      K22_[N]       K23_[N]       K24_[Nm]      K25_[Nm]      K26_[Nm]      K33_[N]       K34_[Nm]      K35_[Nm]      K36_[Nm]      K44_[Nm^2]    K45_[Nm^2]    K46_[Nm^2]    K55_[Nm^2]    K56_[Nm^2]    K66_[Nm^2]    M11_[kg]      M12_[kg]      M13_[kg]      M14_[kgm]     M15_[kgm]     M16_[kgm]     M22_[kg]      M23_[kg]      M24_[kgm]     M25_[kgm]     M26_[kgm]     M33_[kg]      M34_[kgm]     M35_[kgm]     M36_[kgm]     M44_[kgm^2]   M45_[kgm^2]   M46_[kgm^2]   M55_[kgm^2]   M56_[kgm^2]   M66_[kgm^2]\n')
 
@@ -501,7 +553,10 @@ class InputWriter_QBlade(object):
             f.write(f"{str(self.qb_vt['Blade']['DISC']):<{object_lenght}}DISC \n")
             f.write('\n')
 
-            # TODO AddMasses
+            if 'ADDMASS' in self.qb_vt['Blade']:
+                position, mass, inertia = self.qb_vt['Blade']['ADDMASS']
+                # Equivalent 1D blade: zero inertia about the local spanwise Z axis.
+                f.write(f"ADDMASS_{position:.8f} {mass:.8e} {inertia:.8e} {inertia:.8e} 0.0 0.0 0.0 0.0\n\n")
             f.write('LENFRACT_[-]    MASSD_[kg/m]    EIx_[N.m^2]     EIy_[N.m^2]     EA_[N]          GJ_[N.m^2]      GA_[N]          STRPIT_[deg]    KSX_[-]'
                     '         KSY_[-]         RGX_[-]         RGY_[-]         XCM_[-]         YCM_[-]         XCE_[-]         YCE_[-]         XCS_[-]         YCS_[-]\n')
             
@@ -683,7 +738,7 @@ class InputWriter_QBlade(object):
             f.write(f"{str(self.qb_vt['QBladeOcean']['ISFLOATING']):<{object_length}}{'ISFLOATING':<{keyword_length}} - if the structure is fixed the joint coordinates are assigned in a coordinate system with O(0,0,0) at the mudline, for floaters O(0,0,0) is at the MSL and marks the floaters's NP\n")
             f.write(f"{str(self.qb_vt['QBladeOcean']['WATERDENSITY']):<{object_length}}{'WATERDENSITY':<{keyword_length}} -design density, used in flooded member mass calculations\n")
             f.write(f"{str(self.qb_vt['QBladeOcean']['WAVEKINEVAL_MOR']):<{object_length}}{'WAVEKINEVAL_MOR':<{keyword_length}} - 0 - local evaluation, 1 - eval at fixed ref pos, 2 - eval at lagged position\n")
-            f.write(f"{str(self.qb_vt['QBladeOcean']['WAVEKINEVAL_POT']):<{object_length}}{'WAVEKINEVAL_MOR':<{keyword_length}} - 0 - local evaluation, 1 - eval at fixed ref pos, 2 - eval at lagged position\n")
+            f.write(f"{str(self.qb_vt['QBladeOcean']['WAVEKINEVAL_POT']):<{object_length}}{'WAVEKINEVAL_POT':<{keyword_length}} - 0 - local evaluation, 1 - eval at fixed ref pos, 2 - eval at lagged position\n")
             f.write(f"{str(self.qb_vt['QBladeOcean']['WAVEKINTAU']):<{object_length}}{'WAVEKINTAU':<{keyword_length}} - time constant for the lagged waveKin position evaluation\n")
             if self.qb_vt['QBladeOcean']['USEADVANCEDBUOYANCY']:
                 f.write(f"{str(self.qb_vt['QBladeOcean']['ADVANCEDBUOYANCY']):<{object_length}}{'ADVANCEDBUOYANCY':<{keyword_length}} - using an advanced discretization technique (N must be a square int number) to calculate buoyancy of partially submerged members, especially usefull if \"lying\" cylinders are used to generate the draft\n")
@@ -798,6 +853,19 @@ class InputWriter_QBlade(object):
                     f.write(" ".join(ln) + '\n')
                 f.write('\n')
 
+            if 'NElementsRigidRect' in self.qb_vt['QBladeOcean']:
+                f.write('SUBELEMENTSRIGID_RECT\n')
+                f.write('ElemID     BMASSD     XDIM       YDIM       DIAMETER\n')
+                for i in range(len(self.qb_vt['QBladeOcean']['NElementsRigidRect'])):
+                    ln = []
+                    ln.append('{:<10d}'.format(self.qb_vt['QBladeOcean']['ElemID_rect'][i]))
+                    ln.append('{:<10f}'.format(self.qb_vt['QBladeOcean']['MASSD_rect'][i]))
+                    ln.append('{:<10f}'.format(self.qb_vt['QBladeOcean']['SIDE_B'][i]))      # XDIM = side_length_b
+                    ln.append('{:<10f}'.format(self.qb_vt['QBladeOcean']['SIDE_A'][i]))      # YDIM = side_length_a
+                    ln.append('{:<10f}'.format(self.qb_vt['QBladeOcean']['DIAMETER_rect'][i]))
+                    f.write(" ".join(ln) + '\n')
+                f.write('\n')
+
             if 'NElements' in self.qb_vt['QBladeOcean']: # only write this table in case flexible members were defined
                 f.write('SUBELEMENTS\n')
                 f.write('ElemID     MASS_[kg/m]     Eix_[N.m^2]   EA_[N]   GJ_[N.m^2]   STRPIT_[deg]    KSX_[-] KSY_[-]   RGX_[-]  RGY_[-]  XCM_[-]  YCM_[-]  YCE_[-]  XCS_[-]  YCS_[-]  DIA_[m]  DAMP[-]\n')
@@ -849,12 +917,13 @@ class InputWriter_QBlade(object):
             f.write('MemID   Jnt1ID  Jnt2ID  ElmID   ElmRot  HyCoID  IsBuoy  MaGrID  FldArea ElmDsc Name (optional)\n')
             for i in range(self.qb_vt['QBladeOcean']['NSubMembers']):
                 ln = []
+                hycoid_key = 'HyCoID_submem' if 'HyCoID_submem' in self.qb_vt['QBladeOcean'] else 'HyCoID'
                 ln.append('{:<7d}'.format(self.qb_vt['QBladeOcean']['MemID'][i]))
                 ln.append('{:<7d}'.format(int(self.qb_vt['QBladeOcean']['Jnt1ID'][i])))
                 ln.append('{:<7d}'.format(int(self.qb_vt['QBladeOcean']['Jnt2ID'][i])))
                 ln.append('{:<7d}'.format(int(self.qb_vt['QBladeOcean']['ElmID'][i])))
                 ln.append('{:<7d}'.format(int(self.qb_vt['QBladeOcean']['ElmRot'][i])))
-                ln.append('{:<7d}'.format(int(self.qb_vt['QBladeOcean']['HyCoID'][i])))
+                ln.append('{:<7d}'.format(int(self.qb_vt['QBladeOcean'][hycoid_key][i])))
                 ln.append('{:<7d}'.format(int(self.qb_vt['QBladeOcean']['IsBuoy'][i])))
                 ln.append('{:<7d}'.format(int(self.qb_vt['QBladeOcean']['MaGrID'][i])))
                 ln.append('{:<7d}'.format(self.qb_vt['QBladeOcean']['FldArea'][i]))
@@ -876,6 +945,25 @@ class InputWriter_QBlade(object):
                 ln.append('{}'.format(self.qb_vt['QBladeOcean']['MCFC'][i]))
                 f.write(" ".join(ln) + '\n')
             f.write('\n')
+
+            if 'NElementsRigidRect' in self.qb_vt['QBladeOcean']:
+                f.write('HYDROMEMBERCOEFF_RECT\n')
+                f.write('CoeffID CdNx    CaNx    CpNx    CdNy    CaNy    CpNy    MCFC    CdAx*   f_c*    alpha*\n')
+                for i in range(len(self.qb_vt['QBladeOcean']['CoeffID_rect'])):
+                    ln = []
+                    ln.append('{:<7d}'.format(self.qb_vt['QBladeOcean']['CoeffID_rect'][i]))
+                    ln.append('{:.2f}'.format(self.qb_vt['QBladeOcean']['HydroCdNx'][i]))
+                    ln.append('{:.2f}'.format(self.qb_vt['QBladeOcean']['HydroCaNx'][i]))
+                    ln.append('{:.2f}'.format(self.qb_vt['QBladeOcean']['HydroCpNx'][i]))
+                    ln.append('{:.2f}'.format(self.qb_vt['QBladeOcean']['HydroCdNy'][i]))
+                    ln.append('{:.2f}'.format(self.qb_vt['QBladeOcean']['HydroCaNy'][i]))
+                    ln.append('{:.2f}'.format(self.qb_vt['QBladeOcean']['HydroCpNy'][i]))
+                    ln.append('{}'.format(self.qb_vt['QBladeOcean']['MCFC_rect'][i]))
+                    ln.append('{:.2f}'.format(0.0)) # Placeholder for CdAx
+                    ln.append('{:.2f}'.format(0.0)) # Placeholder for f_c
+                    ln.append('{:.2f}'.format(0.0)) # Placeholder for alpha
+                    f.write(" ".join(ln) + '\n')
+                f.write('\n')
 
             f.write('HYDROJOINTCOEFF\n')
             f.write('CoeffID JointID CdA CaA CpA\n')
@@ -926,10 +1014,31 @@ class InputWriter_QBlade(object):
             f.write('\n')
 
             f.write('SUB_Sensor_Locations\n')
+
             for i in range(self.qb_vt['QBladeOcean']['NSub_Sensors']):
                 ln = []
-                ln.append(f"SUB_{str(self.qb_vt['QBladeOcean']['SUB_Sensors'][i])}_{str(self.qb_vt['QBladeOcean']['SUB_Sensors_RelPos'][i])}")
+                ln.append(
+                    f"SUB_{str(self.qb_vt['QBladeOcean']['SUB_Sensors'][i])}_"
+                    f"{str(self.qb_vt['QBladeOcean']['SUB_Sensors_RelPos'][i])}"
+                )
                 f.write(" ".join(ln) + '\n')
+
+            mooring_sensor_positions = self.qb_vt['QBladeOcean'].get('MOO_Sensors_RelPos', [])
+
+            if any(position < 0.0 or position > 1.0 for position in mooring_sensor_positions):
+                raise ValueError("QBlade mooring sensor positions must be between 0 and 1.")
+
+            # A mooring table is required only when mooring members exist.
+            n_mooring = self.qb_vt['QBladeOcean']['NMooMembers']
+            mooring_ids = self.qb_vt['QBladeOcean']['MooID'][:n_mooring] if n_mooring else []
+            for member_id in mooring_ids:
+                for position in mooring_sensor_positions:
+                    f.write(f'MOO_{int(member_id)}_{position:.3f}\n')
+
+
+
+
+                
 
     def write_wave_file(self):
         self.qb_vt['QBladeOcean']['lwaFile'] = os.path.join(self.QBLADE_namingOut + '.lwa')
@@ -1150,10 +1259,34 @@ class InputWriter_QBlade(object):
         self.qb_vt['QSim']['SimFile'] = os.path.join(self.QBLADE_namingOut + '.sim')
         sim_file = os.path.join(self.QBLADE_runDirectory, self.qb_vt['QSim']['SimFile'])
         trb_file_path = os.path.join(self.QBLADE_namingOut, self.qb_vt['Turbine']['TrbFile'])
+        loading_file = self.qb_vt['QSim']['LOADINGFILE']
+        if self.qb_vt['QSim']['MULTIPLELOADINGFILES']:
+            loading_file = os.path.join(self.qb_vt['QSim']['MULTIPLELOADINGFILES'], self.QBLADE_namingOut + '.txt')
+            if not os.path.isfile(loading_file):
+                loading_file = ''
+        if loading_file and os.path.isfile(loading_file):
+            loading_file_name = os.path.basename(loading_file)
+            loading_file_dest = os.path.join(self.QBLADE_runDirectory, loading_file_name)
+            if os.path.abspath(loading_file) != os.path.abspath(loading_file_dest):
+                shutil.copy2(loading_file, loading_file_dest)
+            loading_file = loading_file_name
         object_length = 30 
         keyword_length = 25
 
-        if self.qb_vt['Turbine']['CONTROLLERTYPE'] > 0 and self.qb_vt['QSim']['PRESCRIBETYPE'] == 1:     # if controller is set but rpm has been constrained throghout the simulation
+        # Parked cases (e.g. DLC 6.x: initial pitch >= 89 deg and 0 rpm): hold the rotor at 0 rpm for the whole simulation
+        # and keep the blades feathered with a QBlade event (PITCHTO), which overrides the controller's pitch command.
+        # Without it the controller pitches the blades towards fine pitch (rotor at 0 rpm = below rated).
+        # Idling cases (no controller) keep their initial pitch and leave the rotor free to turn.
+        event_file = ''
+        parked = (float(self.qb_vt['QSim']['INITIAL_PITCH']) >= 89.0 and float(self.qb_vt['QSim']['RPMPRESCRIBED']) == 0.0
+                  and not self.qb_vt['QSim'].get('IDLING', False))
+        if parked:
+            self.qb_vt['QSim']['PRESCRIBETYPE'] = 1
+            event_file = self.QBLADE_namingOut + '_events.txt'
+            with open(os.path.join(self.QBLADE_runDirectory, event_file), 'w') as fe:
+                fe.write(f"PITCHTO 0.1 {float(self.qb_vt['QSim']['INITIAL_PITCH']):.3f} 10.0\n")
+
+        if self.qb_vt['Turbine']['CONTROLLERTYPE'] > 0 and self.qb_vt['QSim']['PRESCRIBETYPE'] == 1 and not parked:     # if controller is set but rpm has been constrained throghout the simulation
             logger.warning('WARNING: RPMPRESCRIBED has been fixed for the duration of the simulation, but a controller was included. The RPMPRESCRIBED parameter is set to 0 instead so the controller can influence the rotational speed after ramp-up is over.')
             self.qb_vt['QSim']['PRESCRIBETYPE'] = 0
             
@@ -1209,8 +1342,8 @@ class InputWriter_QBlade(object):
             f.write(f"{str(self.qb_vt['QSim']['GLOBROT_Y']):<{object_length}}{'GLOBROT_Y':<{keyword_length}} - the global rotation about the y-axis of the turbine [deg]\n")
             f.write(f"{str(self.qb_vt['QSim']['GLOBROT_Z']):<{object_length}}{'GLOBROT_Z':<{keyword_length}} - the global rotation about the z-axis of the turbine [deg]\n")
             #start Dummy placeholders for the moment:
-            f.write(f"{str(''):<{object_length}}{'EVENTFILE':<{keyword_length}} - the loading file name (leave blank if unused)\n")
-            f.write(f"{str(''):<{object_length}}{'LOADINGFILE':<{keyword_length}} - the loading file name (leave blank if unused))\n")
+            f.write(f"{str(event_file):<{object_length - 1}} {'EVENTFILE':<{keyword_length}} - the event file name (parked cases: holds the blade pitch; blank if unused)\n")
+            f.write(f"{str(loading_file + ' '):<{object_length}}{'LOADINGFILE':<{keyword_length}} - the loading file name (leave blank if unused)\n")
             f.write(f"{str(''):<{object_length}}{'SIMFILE':<{keyword_length}} - the simulation file name (leave blank if unused)\n")
             f.write(f"{str(''):<{object_length}}{'MOTIONFILE':<{keyword_length}} - the prescribed motion file name (leave blank if unused)\n")
             #end Dummy placeholders for the moment
@@ -1220,6 +1353,7 @@ class InputWriter_QBlade(object):
             f.write(f"{str(self.qb_vt['QSim']['FLOAT_ROLL']):<{object_length}}{'FLOAT_ROLL':<{keyword_length}} - the initial floater roll [deg]\n")
             f.write(f"{str(self.qb_vt['QSim']['FLOAT_PITCH']):<{object_length}}{'FLOAT_PITCH':<{keyword_length}} - the initial floater pitch [deg]\n")
             f.write(f"{str(self.qb_vt['QSim']['FLOAT_YAW']):<{object_length}}{'FLOAT_YAW':<{keyword_length}} - the initial floater yaw [deg]\n")
+            f.write('END_TURB_1\n')
             f.write('\n')
 
             f.write('----------------------------------------Simulation Settings----------------------------------------------------------\n')

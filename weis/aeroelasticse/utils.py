@@ -518,6 +518,7 @@ class ModesElastoDyn(ExplicitComponent):
 def generate_wind_files(dlc_generator, FAST_namingOut, wind_directory, rotorD, hub_height, turbsim_exe, i_case, generate_for_qblade=False):
 
     Turbulent_Gust = False
+    runTS = False
     if dlc_generator.cases[i_case].turbulent_wind:
         wind_file_plexp = dlc_generator.cases[i_case].PLExp
         if dlc_generator.cases[i_case].user_btsfilename:

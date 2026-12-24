@@ -21,7 +21,7 @@ from openfast_io.FAST_reader         import InputReader_OpenFAST
 import weis.aeroelasticse.runFAST_pywrapper as fastwrap
 from openfast_io.FAST_post         import FAST_IO_timeseries
 from wisdem.floatingse.floating_frame import NULL, NNODES_MAX, NELEM_MAX
-from weis.dlc_driver.dlc_generator    import DLCGenerator
+from weis.dlc_driver.dlc_generator    import DLCGenerator, get_dlc_label_for_aep
 from weis.aeroelasticse.CaseGen_General import CaseGen_General
 from functools import partial
 from weis.aeroelasticse.LinearFAST import LinearFAST
@@ -38,6 +38,8 @@ from wisdem.inputs import load_yaml, write_yaml
 
 
 logger = logging.getLogger("wisdem/weis")
+
+weis_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
 def make_coarse_grid(s_grid, diam):
 
@@ -125,7 +127,7 @@ class FASTLoadCases(ExplicitComponent):
         self.add_input('V_cutout', val=0.0, units='m/s', desc='Maximum wind speed where turbine operates (cut-out)')
         self.add_input('Vrated', val=0.0, units='m/s', desc='rated wind speed')
         self.add_input('hub_height', val=0.0, units='m', desc='hub height')
-        self.add_discrete_input('turbulence_class', val='A', desc='IEC turbulence class')
+        self.add_discrete_input('turbulence_class', val='B', desc='IEC turbulence class')
         self.add_discrete_input('turbine_class', val='I', desc='IEC turbine class')
         self.add_input('Rtip', val=0.0, units='m', desc='dimensional radius of tip')
         self.add_input('shearExp', val=0.0, desc='shear exponent')
@@ -1036,15 +1038,16 @@ class FASTLoadCases(ExplicitComponent):
         if ('openfast_configuration' in modeling_options['General']) and ('path2dll' in modeling_options['General']['openfast_configuration']):
             fst_vt['ServoDyn']['DLL_FileName'] = modeling_options['General']['openfast_configuration']['path2dll']
 
-        if fst_vt['AeroDyn']['IndToler'] == 0.:
-            fst_vt['AeroDyn']['IndToler'] = 'Default'
-        if fst_vt['AeroDyn']['DTAero'] == 0.:
-            fst_vt['AeroDyn']['DTAero'] = 'Default'
-        if 'OLAF' in fst_vt['AeroDyn'] and 'DTfvw' in fst_vt['AeroDyn']['OLAF']:
-            if fst_vt['AeroDyn']['OLAF']['DTfvw'] == 0.:
-                fst_vt['AeroDyn']['OLAF']['DTfvw'] = 'Default'
-        else:
-            fst_vt['AeroDyn']['OLAF'] = {}
+        if fst_vt['AeroDyn']:   # empty for from_openfast decks without AeroDyn (CompAero != 2)
+            if fst_vt['AeroDyn']['IndToler'] == 0.:
+                fst_vt['AeroDyn']['IndToler'] = 'Default'
+            if fst_vt['AeroDyn']['DTAero'] == 0.:
+                fst_vt['AeroDyn']['DTAero'] = 'Default'
+            if 'OLAF' in fst_vt['AeroDyn'] and 'DTfvw' in fst_vt['AeroDyn']['OLAF']:
+                if fst_vt['AeroDyn']['OLAF']['DTfvw'] == 0.:
+                    fst_vt['AeroDyn']['OLAF']['DTfvw'] = 'Default'
+            else:
+                fst_vt['AeroDyn']['OLAF'] = {}
         if fst_vt['ElastoDyn']['DT'] == 0.:
             fst_vt['ElastoDyn']['DT'] = 'Default'
         if fst_vt['Fst']['DT_Out'] == 0.:
@@ -2979,11 +2982,14 @@ class FASTLoadCases(ExplicitComponent):
             self.get_monopile_loading(inputs, outputs)
 
         # If DLC 1.1 not used, calculate_AEP will just compute average power of simulations
-        self.calculate_AEP(dlc_generator, discrete_inputs, outputs)
+        # (power, Cp and control measures need the aerodynamics, e.g. not with prescribed rotor loads)
+        if bool(self.fst_vt['Fst']['CompAero']):
+            self.calculate_AEP(dlc_generator, discrete_inputs, outputs)
 
         self.get_weighted_DELs(dlc_generator, inputs, discrete_inputs, outputs)
         
-        self.get_control_measures(inputs, outputs)
+        if bool(self.fst_vt['Fst']['CompAero']):
+            self.get_control_measures(inputs, outputs)
 
         self.get_signalperiods( outputs, discrete_outputs)
 
@@ -3265,11 +3271,12 @@ class FASTLoadCases(ExplicitComponent):
 
         modopts = self.options['modeling_options']
         DLCs = [i_dlc['DLC'] for i_dlc in modopts['DLC_driver']['DLCs']]
-        if 'AEP' in DLCs:
-            DLC_label_for_AEP = 'AEP'
-        else:
+        DLC_label_for_AEP = get_dlc_label_for_aep(DLCs)
+        if DLC_label_for_AEP is None:
             DLC_label_for_AEP = '1.1'
-            logger.warning('WARNING: DLC 1.1 is being used for AEP calculations.  Use the AEP DLC for more accurate wind modeling with constant TI.')
+            logger.warning('WARNING: No dedicated AEP-like DLC was found. Falling back to DLC 1.1 logic if matching cases exist.')
+        elif DLC_label_for_AEP != 'AEP':
+            logger.warning(f'WARNING: DLC {DLC_label_for_AEP} is being used for AEP calculations. Use the AEP DLC for more accurate wind modeling with constant TI.')
 
         idx_pwrcrv = []
         U = []
@@ -3277,6 +3284,17 @@ class FASTLoadCases(ExplicitComponent):
             if dlc_generator.cases[i_case].label == DLC_label_for_AEP:
                 idx_pwrcrv.append(i_case)
                 U.append(dlc_generator.cases[i_case].URef)
+
+        if len(idx_pwrcrv) == 0 and DLC_label_for_AEP != 'Custom':
+            custom_ids = [i_case for i_case in range(dlc_generator.n_cases) if dlc_generator.cases[i_case].label == 'Custom']
+            if len(custom_ids) > 0:
+                logger.warning('WARNING: No cases matched the selected AEP-like DLC label. Falling back to Custom DLC cases for AEP calculation.')
+                DLC_label_for_AEP = 'Custom'
+                idx_pwrcrv = custom_ids
+                U = [dlc_generator.cases[i_case].URef for i_case in custom_ids]
+
+        idx_pwrcrv = np.array(idx_pwrcrv, dtype=int)
+        U = np.array(U)
 
         if len(U) > 0:
             self.cruncher.set_probability_turbine_class(U, discrete_inputs['turbine_class'], idx=idx_pwrcrv)
@@ -3288,12 +3306,28 @@ class FASTLoadCases(ExplicitComponent):
         if self.n_ws_aep > 0:
             AEP, _ = self.cruncher.compute_aep("GenPwr", idx=idx_pwrcrv)
             outputs['AEP'] = AEP
+            if DLC_label_for_AEP == 'Custom':
+                case_prob = np.array([dlc_generator.cases[i_case].probability for i_case in idx_pwrcrv], dtype=float)
+                case_power = np.array(sum_stats['GenPwr']['mean'].iloc[idx_pwrcrv], dtype=float)
+                valid_mask = np.isfinite(case_prob) & np.isfinite(case_power) & (case_prob > 0.0)
 
-            n_seeds_AEP = 0
+                if np.any(~valid_mask):
+                    logger.warning(f'WARNING: Ignoring {np.count_nonzero(~valid_mask)} Custom AEP cases with invalid probability or power statistics.')
+                    case_prob = case_prob[valid_mask]
+                    case_power = case_power[valid_mask]
+
+                active_prob_sum = np.sum(case_prob)
+                if len(case_prob) == 0 or active_prob_sum <= 0.0:
+                    logger.warning('WARNING: Valid Custom DLC probabilities were not available for AEP. Falling back to Weibull-based AEP weighting.')
+                else:
+                    if abs(active_prob_sum - 1.0) > 1.e-3:
+                        logger.warning(f'WARNING: Active Custom AEP probabilities sum to {active_prob_sum:.6f}. Only using the active probability mass for AEP calculation.')
+                    #case_prob /= active_prob_sum
+                    outputs['AEP'] = np.sum(case_power * case_prob) * 24.0 * 365.0
+
             if len(idx_pwrcrv) > 0:
                 sum_stats = sum_stats.iloc[idx_pwrcrv]
                 outputs['V'] = np.unique(U)
-                n_seeds_AEP = int(len(U) / len(np.unique(U)))
             else:
                 outputs['V'] = dlc_generator.cases[0].URef
                 logger.warning('WARNING: OpenFAST is not run using DLC AEP, 1.1, or 1.2. AEP cannot be estimated well. Using average power instead.')
@@ -3305,8 +3339,8 @@ class FASTLoadCases(ExplicitComponent):
             # Average across turbulent seeds for each wind speed
             def avg_seeds(vec):
                 vec = np.asarray(vec)
-                if n_seeds_AEP > 1:
-                    return np.array([(vec[i] + vec[i+1]) / n_seeds_AEP for i in range(0, len(vec), n_seeds_AEP)])
+                if len(U) > 0:
+                    return np.array([vec[U == u].mean() for u in np.unique(U)])
                 else:
                     return vec
             outputs['Cp'] = avg_seeds(sum_stats['RtFldCp']['mean'])
@@ -3327,7 +3361,7 @@ class FASTLoadCases(ExplicitComponent):
         fatigue_dlc_operation = ['1.2', '3.1', '4.1']
         fatigue_dlc_parked = ['6.4']
         fatigue_dlc_fault = ['2.4', '7.2']
-        fatigue_dlcs = fatigue_dlc_operation + fatigue_dlc_parked + fatigue_dlc_fault
+        fatigue_dlcs = fatigue_dlc_operation + fatigue_dlc_parked + fatigue_dlc_fault + ['Custom']
         
         # See if we have fatigue DLCs
         U = np.zeros(dlc_generator.n_cases)
@@ -3349,16 +3383,33 @@ class FASTLoadCases(ExplicitComponent):
 
         # If fatigue DLCs are present, then limit analysis to those only
         if len(ifat) > 0:
+            if any(dlc_generator.cases[k].label == 'Custom' for k in ifat):
+                ifat = [k for k in ifat if dlc_generator.cases[k].label == 'Custom']
             U = U[ifat]
-        
-        # Get wind distribution probabilities, make sure they are normalized
-        self.cruncher.set_probability_turbine_class(U, discrete_inputs['turbine_class'], idx=ifat)
+
+        is_custom = len(ifat) > 0 and dlc_generator.cases[ifat[0]].label == 'Custom'
+        if is_custom:
+            # Preserve joint-state weighting from the Custom lookup table at case level.
+            case_prob = np.array([dlc_generator.cases[k].probability for k in ifat])
+            prob_sum = np.sum(case_prob)
+            if prob_sum <= 0.0:
+                raise Exception('Custom DLC case probabilities must be defined with a positive sum before fatigue weighting')
+            if abs(prob_sum - 1.0) > 1.e-3:
+                logger.warning(f'WARNING: Custom DLC case probabilities sum to {prob_sum:.6f}, not 1.0. Fatigue DEL/damage weighting will use the provided partial probability mass.')
+            iop, inonop, ifault = ifat, [], []
+            self.cruncher.prob[ifat] = case_prob
+        else:
+            # Get wind distribution probabilities, make sure they are normalized
+            self.cruncher.set_probability_turbine_class(U, discrete_inputs['turbine_class'], idx=ifat)
 
         # Scale all DELs and damage by probability and collapse over the various DLCs (inner dot product)
         dels_total, damage_total = self.cruncher.compute_total_fatigue(lifetime=inputs['lifetime'],
                                                                        idx=iop, idx_park=inonop, idx_fault=ifault, n_fault=10)
         dels_total = dels_total.loc['Weighted']
         damage_total = damage_total.loc['Weighted']
+        if is_custom: # pCrunch normalizes the probabilities
+            dels_total *= prob_sum
+            damage_total *= prob_sum
         
         # Standard DELs for blade root and tower base
         outputs['DEL_RootMyb'] = np.max([dels_total[f'RootMyb{k+1}'] for k in range(self.n_blades)])
