@@ -177,13 +177,15 @@ def lost_entries(turbine_v1, *converted):
     return lost
 
 
-def run_windio_converter(converter):
+def run_windio_converter(converter, filename):
     """The windIO converter only prints the errors of a component and leaves the component empty, stop instead"""
     with redirect_stdout(io.StringIO()) as log:
         converter.convert()
+    print(log.getvalue())
     if "could not be converted successfully" in log.getvalue():
+        os.remove(filename)
         raise RuntimeError(
-            f"{log.getvalue()}\nThe windIO converter failed. If start_nd_arc or end_nd_arc are missing, convert the output "
+            "The windIO converter failed. If start_nd_arc or end_nd_arc are missing, convert the output "
             "file of a WEIS 1.x run of this turbine instead, there the positions of all layers and webs are included."
         )
 
@@ -195,8 +197,8 @@ def convert(filename_v1, filename_v2):
     turbine = deepcopy(turbine_v1)
     convert_layer_widths(turbine)
     windIO.yaml.write_yaml(turbine, filename_v2)
-    run_windio_converter(v1p0_to_v2p0(filename_v2, filename_v2))
-    run_windio_converter(v2p0_to_v2p1(filename_v2, filename_v2))
+    run_windio_converter(v1p0_to_v2p0(filename_v2, filename_v2), filename_v2)
+    run_windio_converter(v2p0_to_v2p1(filename_v2, filename_v2), filename_v2)
 
     turbine = windIO.load_yaml(filename_v2)
     turbine["windIO_version"] = "2.1"

@@ -29,7 +29,7 @@ custom_line_properties = {
 
 def update_options(options,override):
     for key, value in override.items():
-        if isinstance(value, dict) and key in options:
+        if isinstance(value, dict) and isinstance(options.get(key), dict):
             update_options(options[key], value)
         elif key in options:
             options[key] = value
@@ -65,7 +65,7 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
         
         if analysis_override:
             update_options(self.analysis_options, analysis_override)
-            sch.load_analysis_yaml(self.analysis_options)
+            self.analysis_options = sch.load_analysis_yaml(self.analysis_options)
 
         self.set_run_flags()
         self.set_openmdao_vectors()
@@ -501,7 +501,7 @@ class WindTurbineOntologyPythonWEIS(WindTurbineOntologyPython):
             logger.warning('Level4 is no longer a WEIS modeling option.  Please use QBlade instead.  Level4 will be depreciated in a future release.')
 
         for old, new in [('potential_model_override', 'bem_method'), ('potential_bem_members', 'bem_members')]:
-            if old in modopts_no_defaults.get('RAFT', {}):
+            if old in modopts_no_defaults.get('RAFT', {}) and new not in modopts_no_defaults.get('General', {}).get('potential_flow_modeling', {}):
                 self.modeling_options['General']['potential_flow_modeling'][new] = modopts_no_defaults['RAFT'][old]
                 logger.warning(f'RAFT: {old} is no longer a WEIS modeling option.  Please use General: potential_flow_modeling: {new} instead.')
 

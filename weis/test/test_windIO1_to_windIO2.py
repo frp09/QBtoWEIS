@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -60,10 +62,14 @@ class TestWindIOConversion(unittest.TestCase):
         """The windIO converter only prints its errors, the blade would be left without webs and layers"""
         converter = mock.Mock()
         converter.convert.side_effect = lambda: print("Blade component could not be converted successfully. Please check.")
-        with self.assertRaises(RuntimeError):
-            run_windio_converter(converter)
+        with tempfile.TemporaryDirectory() as folder:
+            filename = os.path.join(folder, "turbine.yaml")
+            open(filename, "w").close()
+            with self.assertRaises(RuntimeError):
+                run_windio_converter(converter, filename)
+            self.assertFalse(os.path.exists(filename))
         converter.convert.side_effect = lambda: print("Blade converted successfully")
-        run_windio_converter(converter)
+        run_windio_converter(converter, "")
 
     def test_reynolds_interpolation(self):
         """The aero tables are interpolated on Re when an airfoil has several Reynolds numbers"""

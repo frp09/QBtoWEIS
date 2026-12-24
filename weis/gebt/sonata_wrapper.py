@@ -239,8 +239,7 @@ class SONATA_WEIS(ExplicitComponent):
         mu3 = 2*zeta[2]/omega[2]
         mu = np.array([mu1, mu2, mu3, mu2, mu1, mu3])
                 
-        if not os.path.isdir(os.path.join(weis_dir,'sonata_temp')):
-            os.makedirs(os.path.join(weis_dir,'sonata_temp'))
+        os.makedirs(os.path.join(weis_dir,'sonata_temp'), exist_ok=True)
 
         run_dir = os.path.join(weis_dir,'sonata_temp')
         job_str = run_name

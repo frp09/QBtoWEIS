@@ -254,7 +254,7 @@ class PoseOptimizationWEIS(PoseOptimization):
             else:
                 print('WARNING: the tip deflection is set to be constrained, but spar caps thickness is not an active design variable. The constraint is not enforced.')
 
-        if blade_constr["strains_spar_cap_ss"]["flag"]:
+        if blade_constr["strains_spar_cap_ss"]["flag"] and any(self.level_flags[1:]):  # rlds_post needs simulated loads
             # Remove generic WISDEM one
             name = 'rotorse.rs.constr.constr_max_strainU_spar'
             if name in wt_opt.model._responses:
@@ -270,7 +270,7 @@ class PoseOptimizationWEIS(PoseOptimization):
                                         upper=1.0
             )
 
-        if blade_constr["strains_spar_cap_ps"]["flag"]:
+        if blade_constr["strains_spar_cap_ps"]["flag"] and any(self.level_flags[1:]):  # rlds_post needs simulated loads
             # Remove generic WISDEM one
             name = 'rotorse.rs.constr.constr_max_strainL_spar'
             if name in wt_opt.model._responses:

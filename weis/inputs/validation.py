@@ -109,7 +109,7 @@ def check_angle_units(instance):
         limits.append(('theta_coordinate', theta, ['lower_bound', 'upper_bound'], 6.3))
 
     for name, entry, keys, max_rad in limits:
-        if entry['flag'] and any(0.0 < abs(entry[key]) < max_rad for key in keys):
+        if entry['flag'] and any(0.0 < abs(entry.get(key, 0.0)) < max_rad for key in keys):
             logger.warning(f'WARNING: The limits of {name} in the analysis options are very small. The unit is deg since WEIS 2.0, it was rad before.')
 
 def load_analysis_yaml(finput):
@@ -120,7 +120,7 @@ def load_analysis_yaml(finput):
     if isinstance(finput.get('merit_figure_user'), dict):
         finput['merit_figure_user'] = [finput['merit_figure_user']]
     # A user-defined merit figure replaces the standard one
-    if any(merit_figure.get('name', '') != '' for merit_figure in finput.get('merit_figure_user', [])):
+    if any(merit_figure.get('name', '') != '' for merit_figure in finput.get('merit_figure_user') or []):
         finput['merit_figure'] = 'none'
     instance = wisval._validate(finput, merged_schema, defaults=True, restrictive=True)
     check_angle_units(instance)
