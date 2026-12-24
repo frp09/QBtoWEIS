@@ -1682,9 +1682,9 @@ class WindPark(om.Group):
                     self.connect('blade.outer_shape.s',                 'sonata.grid')
                     self.connect('blade.pa.chord_param',                    'sonata.chord')
                     self.connect('rotorse.theta',                           'sonata.twist')
-                    self.connect('blade.outer_shape.ref_axis',          'sonata.ref_axis_blade')
-                    self.connect('blade.outer_shape.pitch_axis',        'sonata.pitch_axis')
-                    self.connect('blade.interp_airfoils.r_thick_interp',    'sonata.r_thick')
+                    self.connect('blade.high_level_blade_props.blade_ref_axis', 'sonata.ref_axis_blade')
+                    self.connect('blade.pa.section_offset_y_param',         'sonata.section_offset_y')
+                    self.connect('blade.interp_airfoils.rthick_interp',     'sonata.r_thick')
                     # self.connect('airfoils.name',                           'sonata.airfoils_name')
                     self.connect('blade.opt_var.af_position',               'sonata.airfoils_position')
                     spars_tereinf = modeling_options["WISDEM"]["RotorSE"]["spars_tereinf"]

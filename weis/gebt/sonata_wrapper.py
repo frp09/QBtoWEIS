@@ -8,7 +8,7 @@ from scipy.interpolate import interp1d
 import pickle
 import yaml
 from weis.aeroelasticse.openmdao_qblade import QBLADELoadCases
-import wisdem.inputs.validation as IO
+from windIO.yaml import write_yaml
 
 weis_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
@@ -29,8 +29,7 @@ class SONATA_WEIS(ExplicitComponent):
         # wt_init = self.options["wt_init"]
 
         n_span = modeling_options['WISDEM']['RotorSE']['n_span']
-        n_af = modeling_options["WISDEM"]["RotorSE"]["n_af"]
-        n_af_span = modeling_options["WISDEM"]["RotorSE"]["n_af_span"]
+        n_af_master = modeling_options["WISDEM"]["RotorSE"]["n_af_master"]
 
         n_opt_spar_cap_ss = self.get_n_opt(analysis_options, modeling_options, 'spar_cap_ss')
         n_opt_spar_cap_ps = self.get_n_opt(analysis_options, modeling_options, 'spar_cap_ps')
@@ -42,11 +41,10 @@ class SONATA_WEIS(ExplicitComponent):
         self.add_input('chord',                 val=np.zeros(n_span),       units='m',      desc='chord at airfoil locations')
         self.add_input('twist',                 val=np.zeros(n_span),       units='deg',    desc='twist at airfoil locations')
         self.add_input('ref_axis_blade',        val=np.zeros((n_span,3)),   units='m',      desc='2D array of the coordinates (x,y,z) of the blade reference axis, defined along blade span. The coordinate system is the one of BeamDyn: it is placed at blade root with x pointing the suction side of the blade, y pointing the trailing edge and z along the blade span. A standard configuration will have negative x values (prebend), if swept positive y values, and positive z values.')
-        self.add_input('pitch_axis',            val=np.zeros(n_span),                       desc='Leading-edge positions from a reference blade axis (usually blade pitch axis). Locations are normalized by the local chord length. Positive in -x direction for airfoil-aligned coordinate system')
+        self.add_input('section_offset_y',      val=np.zeros(n_span),       units='m',      desc='Distance along the chord from the leading edge to the reference axis. Positive if the leading edge is upstream of the reference axis')
         self.add_input('r_thick',               val=np.zeros(n_span),                       desc='1D array of the relative thicknesses of each airfoil.')
         
-        # self.add_discrete_input("airfoils_name", val=n_af * [""], desc="1D array of names of airfoils.")
-        self.add_input("airfoils_position",     val=np.zeros(n_af_span), desc="1D array of the non dimensional positions of the airfoils af_used defined along blade span.")
+        self.add_input("airfoils_position",     val=np.zeros(n_af_master), desc="1D array of the non dimensional positions of the airfoils af_used defined along blade span.")
         self.add_input(
             "s_opt_spar_cap_ss",
             val=np.zeros(n_opt_spar_cap_ss),
@@ -108,62 +106,46 @@ class SONATA_WEIS(ExplicitComponent):
 
         # Mimic windIO yaml dict which is used as a Sonata input with WEIS data
         wt_init = self.options["wt_init"]
-        fem_dict = {'internal_structure_2d_fem': wt_init['components']['blade']['internal_structure_2d_fem']}
+        structure = wt_init['components']['blade']['structure']
 
-        for i in range(modeling_options["WISDEM"]["RotorSE"]["n_layers"]):
-            if "Spar_Cap_SS".lower() in fem_dict['internal_structure_2d_fem']['layers'][i]['name'].lower():
-                fem_dict['internal_structure_2d_fem']['layers'][i]["thickness"]["grid"] = inputs["s_opt_spar_cap_ss"]
-                fem_dict['internal_structure_2d_fem']['layers'][i]["thickness"]["values"] = inputs["spar_cap_ss_opt"]
-            if "Spar_Cap_PS".lower() in fem_dict['internal_structure_2d_fem']['layers'][i]['name'].lower():
-                fem_dict['internal_structure_2d_fem']['layers'][i]["thickness"]["grid"] = inputs["s_opt_spar_cap_ps"]
-                fem_dict['internal_structure_2d_fem']['layers'][i]["thickness"]["values"] = inputs["spar_cap_ps_opt"]
-            if "TE_reinforcement_SS".lower() in fem_dict['internal_structure_2d_fem']['layers'][i]['name'].lower():
-                fem_dict['internal_structure_2d_fem']['layers'][i]["thickness"]["grid"] = inputs["s_opt_te_ss"]
-                fem_dict['internal_structure_2d_fem']['layers'][i]["thickness"]["values"] = inputs["te_ss_opt"]
-            if "TE_reinforcement_PS".lower() in fem_dict['internal_structure_2d_fem']['layers'][i]['name'].lower():
-                fem_dict['internal_structure_2d_fem']['layers'][i]["thickness"]["grid"] = inputs["s_opt_te_ps"]
-                fem_dict['internal_structure_2d_fem']['layers'][i]["thickness"]["values"] = inputs["te_ps_opt"]
+        for layer in structure['layers']:
+            if "Spar_Cap_SS".lower() in layer['name'].lower():
+                layer["thickness"]["grid"] = inputs["s_opt_spar_cap_ss"].tolist()
+                layer["thickness"]["values"] = inputs["spar_cap_ss_opt"].tolist()
+            if "Spar_Cap_PS".lower() in layer['name'].lower():
+                layer["thickness"]["grid"] = inputs["s_opt_spar_cap_ps"].tolist()
+                layer["thickness"]["values"] = inputs["spar_cap_ps_opt"].tolist()
+            if "TE_reinforcement_SS".lower() in layer['name'].lower():
+                layer["thickness"]["grid"] = inputs["s_opt_te_ss"].tolist()
+                layer["thickness"]["values"] = inputs["te_ss_opt"].tolist()
+            if "TE_reinforcement_PS".lower() in layer['name'].lower():
+                layer["thickness"]["grid"] = inputs["s_opt_te_ps"].tolist()
+                layer["thickness"]["values"] = inputs["te_ps_opt"].tolist()
 
-        twist_in_rad = np.deg2rad(inputs["twist"])
+        grid = inputs["grid"].tolist()
+        airfoils = [
+            {"name": af["name"], "spanwise_position": float(position)}
+            for af, position in zip(wt_init['components']['blade']['outer_shape']['airfoils'], inputs["airfoils_position"])
+        ]
 
         sonata_blade_dict = {
             "name": 
                 str(modeling_options['General']['qblade_configuration']['QB_run_mod']),
+            "windIO_version": wt_init["windIO_version"],
             "components": {
                 "blade": {
-                    "outer_shape_bem": {
-                        "airfoil_position": {
-                            "grid": inputs["airfoils_position"].tolist(),
-                            "labels": wt_init['components']['blade']['outer_shape_bem']['airfoil_position']['labels']
-                        },
-                        "chord": {
-                            "grid": inputs["grid"].tolist(),
-                            "values": inputs["chord"].tolist()
-                        },
-                        "twist": {
-                            "grid": inputs["grid"].tolist(),
-                            "values": twist_in_rad.tolist()
-                        },
-                        "pitch_axis": {
-                            "grid": inputs["grid"].tolist(),
-                            "values": inputs["pitch_axis"].tolist()
-                        },
-                        "reference_axis": {
-                            "x": {
-                                "grid": inputs["grid"].tolist(),
-                                "values": inputs["ref_axis_blade"][:, 0].tolist()
-                            },
-                            "y": {
-                                "grid": inputs["grid"].tolist(),
-                                "values": inputs["ref_axis_blade"][:, 1].tolist()
-                            },
-                            "z": {
-                                "grid": inputs["grid"].tolist(),
-                                "values": inputs["ref_axis_blade"][:, 2].tolist()
-                            }
-                        }
+                    "reference_axis": {
+                        "x": {"grid": grid, "values": inputs["ref_axis_blade"][:, 0].tolist()},
+                        "y": {"grid": grid, "values": inputs["ref_axis_blade"][:, 1].tolist()},
+                        "z": {"grid": grid, "values": inputs["ref_axis_blade"][:, 2].tolist()}
                     },
-                    "internal_structure_2d_fem": fem_dict["internal_structure_2d_fem"]
+                    "outer_shape": {
+                        "airfoils": airfoils,
+                        "chord": {"grid": grid, "values": inputs["chord"].tolist()},
+                        "twist": {"grid": grid, "values": inputs["twist"].tolist()},
+                        "section_offset_y": {"grid": grid, "values": inputs["section_offset_y"].tolist()}
+                    },
+                    "structure": structure
                 }
             },
             "airfoils": wt_init["airfoils"],
@@ -219,8 +201,8 @@ class SONATA_WEIS(ExplicitComponent):
         with open(filename, 'wb') as file:              #write SONATA blade dictionary in pickle format
             pickle.dump(sonata_blade_dict, file)
 
-        filename = filename.replace('p', 'yaml')        #write SONATA blade dictionary in yaml format
-        IO.write_yaml(sonata_blade_dict, filename)
+        filename = os.path.splitext(filename)[0] + '.yaml'        #write SONATA blade dictionary in yaml format
+        write_yaml(sonata_blade_dict, filename)
 
         #with open(filename, 'w') as file:              #write SONATA blade dictionary in json format
         #    yaml.dump(sonata_blade_dict, file, sort_keys = True)     
@@ -258,7 +240,7 @@ class SONATA_WEIS(ExplicitComponent):
         run_dir = os.path.join(weis_dir,'sonata_temp')
         job_str = modeling_options['General']['qblade_configuration']['QB_run_mod']
         
-        beam_struct_eval(flags_dict, Loads_dict, radial_stations, job, run_dir, job_str, mu)
+        beam_struct_eval(sonata_blade_dict['name'], flags_dict, Loads_dict, radial_stations, job, run_dir, job_str, mu)
         
         
         
