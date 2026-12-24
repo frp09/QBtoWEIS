@@ -1,0 +1,81 @@
+general:
+    folder_output: opt_output
+    fname_output: med_monopile
+driver:
+    optimization:
+        flag: true
+        solver: LN_COBYLA
+        max_iter: 3
+        tol: 0.0001
+recorder:
+    flag: true
+    file_name: cases.sql
+    includes: [towerse.tower_mass, fixedse.monopile_mass, fixedse.structural_frequencies]
+merit_figure: structural_mass
+design_variables:
+    tower:
+        outer_diameter:
+            flag: false
+        layer_thickness:
+            flag: true
+            lower_bound: 0.02
+            upper_bound: 0.2
+    monopile:
+        outer_diameter:
+            flag: false
+        layer_thickness:
+            flag: true
+            lower_bound: 0.02
+            upper_bound: 0.2
+    user:
+    -   name: tower.diameter
+        indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        ref: [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+        lower_bound: [7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0]
+        upper_bound: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+constraints:
+    tower:
+        stress:
+            flag: true
+        global_buckling:
+            flag: true
+        shell_buckling:
+            flag: true
+        d_to_t:
+            flag: true
+            lower_bound: 50.0
+            upper_bound: 170.0
+        taper:
+            flag: true
+            lower_bound: 0.2
+        slope:
+            flag: true
+        thickness_slope:
+            flag: true
+    monopile:
+        stress:
+            flag: true
+        global_buckling:
+            flag: true
+        shell_buckling:
+            flag: true
+        d_to_t:
+            flag: true
+            lower_bound: 50.0
+            upper_bound: 170.0
+        taper:
+            flag: true
+            lower_bound: 0.2
+        frequency_1:
+            flag: true
+            lower_bound: 0.1505465
+            upper_bound: 0.1663935
+        tower_diameter_coupling:
+            flag: true
+    damage:
+        tower_fatigue:
+            flag: true
+        monopile_fatigue:
+            flag: true
+    qblade_failed:
+        flag: true

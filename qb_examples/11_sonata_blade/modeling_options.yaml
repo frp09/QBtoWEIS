@@ -1,0 +1,179 @@
+# Requires SONATA. Only a few radial stations are analysed to keep the example fast, use 20 or more for design
+# model_only: the QBlade files are written, but QBlade is not run
+General:
+    verbosity: false
+    qblade_configuration:
+        flag: true
+        QB_run_mod: med_sonata
+        QB_run_dir: opt_output/qblade_runs
+        qbtoweis_output_filter: QBtoWEIS_output_filter.txt
+        number_of_workers: 1
+        model_only: true
+WISDEM:
+    RotorSE:
+        flag: true
+        n_span: 101
+        n_pitch_perf_surfaces: 10
+        max_pitch_perf_surfaces: 30.0
+        n_tsr_perf_surfaces: 10
+        spar_cap_ss: Spar_Cap_SS
+        spar_cap_ps: Spar_Cap_PS
+        te_ss: TE_reinforcement_SS
+        te_ps: TE_reinforcement_PS
+        peak_thrust_shaving: false
+        thrust_shaving_coeff: 0.8
+        n_sector: 8
+        hubloss: true
+        tiploss: true
+        wakerotation: true
+        usecd: true
+    DriveSE:
+        flag: true
+    TowerSE:
+        flag: true
+    BOS:
+        flag: false
+    FixedBottomSE:
+        flag: true
+    LCOE:
+        flag: true
+        wake_loss_factor: 0.15
+        fixed_charge_rate: 0.056
+        bos_per_kW: 4053.0
+        opex_per_kW: 137.0
+        turbine_number: 40.0
+        labor_rate: 58.8
+        painting_rate: 30.0
+        blade_mass_cost_coeff: 11.773976484067637
+        hub_mass_cost_coeff: 3.899999999999999
+        pitch_system_mass_cost_coeff: 22.1
+        spinner_mass_cost_coeff: 11.1
+        lss_mass_cost_coeff: 11.9
+        bearing_mass_cost_coeff: 4.499999999999999
+        gearbox_mass_cost_coeff: 12.9
+        hss_mass_cost_coeff: 6.8
+        generator_mass_cost_coeff: 13.604766388609715
+        bedplate_mass_cost_coeff: 2.9
+        yaw_mass_cost_coeff: 8.3
+        converter_mass_cost_coeff: 18.8
+        transformer_mass_cost_coeff: 18.8
+        hvac_mass_cost_coeff: 124.0
+        cover_mass_cost_coeff: 5.7
+        elec_connec_machine_rating_cost_coeff: 41.85
+        platforms_mass_cost_coeff: 17.1
+        tower_mass_cost_coeff: 2.8148578108740643
+        controls_machine_rating_cost_coeff: 21.15
+        crane_cost: 12000.0
+        electricity_price: 0.04
+        reserve_margin_price: 120.0
+        capacity_credit: 0.0
+        benchmark_price: 0.071
+Environment:
+    air_density: 1.225
+    air_dyn_viscosity: 1.81e-05
+    weib_shape_parameter: 2.0
+    air_speed_sound: 340.0
+    shear_exp: 0.0
+    water_density: 1025.0
+    water_dyn_viscosity: 0.0013351
+    soil_shear_modulus: 140000000.0
+    soil_poisson: 0.4
+    water_depth: 30.0
+    significant_wave_height: 4.52
+    significant_wave_period: 9.45
+QBlade:
+    flag: true
+    simulation:
+        Simulate: true
+        ADDCHANNELS: ['Aerodynamic Power [W]', 'Aerodynamic Thrust [N]', Reynolds, Axial Induction, Lift Coeffficient, Drag Coefficient]
+        MODNEWTONITER: 1
+        DLCGenerator: true
+        TIMESTEP: 0.04
+        STOREFROM: 100.0
+        PRESCRIBETYPE: 0
+        ISOFFSHORE: 1
+        ADDDAMP: 20
+        ADDDAMPFACTOR: 10
+        STOREHYDRO: false
+    Aero:
+        ROTORTYPE: HAWT
+        INVERTEDFOILS: false
+        AFTabMod: 2
+    Main:
+        GLBGEOEPS: 0.2
+        DRTRDOF: false
+        DEF_OUT: true
+        BLD_1: [0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0]
+        BLD_2: [0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0]
+        BLD_3: [0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0]
+        TWR: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    Tower:
+        CRITDAMP: 2
+        STIFFTUNER: 10.0
+        MASSTUNER: 1.0
+        DISC: 20
+    Blade:
+        USERAYLEIGHDMP_ANISO: true
+        RAYLEIGHDMP_ANISO: [0.009362055, 0.007402555, 0.004420971, 0.0, 0.0, 0.0]
+        STIFFTUNER: 1.0
+        MASSTUNER: 1.0
+        DISCTYPE: 1
+        DISC: 45
+        BEAMTYPE: 2
+    Turbine:
+        CONTROLLERTYPE: 1
+        CONTROLLERFILE: libdiscon_ROSCO-2.9.0
+        DISCTYPE: 2
+        NUMPANELS: 40
+        WAKETYPE: 1
+        BEMSPEEDUP: 20
+        DYNSTALLTYPE: 2
+        UNSTEADYAERO: true
+        POLARDISC: 16
+        HIMMELSKAMP: true
+    QBladeOcean:
+        override_morison_coefficients: true
+        override_wave: false
+        HydroCdN: 1.0
+        HydroCaN: 1.0
+        HydroCpN: 0.0
+        HydroCdA: 1.6
+        HydroCaA: 1.0
+        HydroCpA: 0.0
+        MCFC: 1
+        IsBuoy: 1
+SONATA:
+    flag: true
+    radial_stations: [0.0, 0.1, 0.3, 0.5, 0.7, 0.85, 1.0]
+    mesh_resolution: 400
+    choose_cutoff: 2
+DLC_driver:
+    metocean_conditions:
+        wind_speed: [3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25]
+        wave_height_NSS: [1.589253312, 1.589253312, 1.796850486, 2.066758485, 2.39622745, 2.785549752, 3.237992345, 3.757419053, 4.346083996, 5.004368641, 5.731637064, 6.526989576]
+        wave_period_NSS: [9.788170598, 9.788170598, 9.992163283, 10.24618949, 10.54260929, 10.87776655, 11.25141272, 11.66433667, 12.11660442, 12.60751661, 13.13629721, 13.70255467]
+        wave_height_fatigue: [1.589253312, 1.589253312, 1.796850486, 2.066758485, 2.39622745, 2.785549752, 3.237992345, 3.757419053, 4.346083996, 5.004368641, 5.731637064, 6.526989576]
+        wave_period_fatigue: [9.788170598, 9.788170598, 9.992163283, 10.24618949, 10.54260929, 10.87776655, 11.25141272, 11.66433667, 12.11660442, 12.60751661, 13.13629721, 13.70255467]
+        wave_height_SSS: [1.589253312, 1.589253312, 1.796850486, 2.066758485, 2.39622745, 2.785549752, 3.237992345, 3.757419053, 4.346083996, 5.004368641, 5.731637064, 6.526989576]
+        wave_period_SSS: [9.788170598, 9.788170598, 9.992163283, 10.24618949, 10.54260929, 10.87776655, 11.25141272, 11.66433667, 12.11660442, 12.60751661, 13.13629721, 13.70255467]
+        wave_height_1: 6.98
+        wave_period_1: 11.7
+        wave_height_50: 10.68
+        wave_period_50: 14.2
+    DLCs:
+    -   DLC: '1.1'
+        wind_speed: [8]
+        n_seeds: 1
+        analysis_time: 20.0
+        transient_time: 5.0
+        turbulent_wind:
+            HubHt: 190.0
+            GridHeight: 320.0
+            GridWidth: 350.0
+            Clockwise: true
+            RefHt: 190.0
+            PLExp: 0.11
+            IECturbc: -1
+            IEC_WindType: 3ETM
+ROSCO:
+    tuning_yaml: ../06_bladeOpt/MED15-308_ROSCO.yaml

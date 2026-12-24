@@ -1,0 +1,170 @@
+path_params:
+  FAST_InputFile: Hagnesia_Heavy.fst
+  FAST_directory: .
+  rotor_performance_filename: ../Hagnesia_Heavy/Hagnesia_Heavy_Cp_Ct_Cq.txt
+controller_params:
+  flag: true
+  PS_Mode: 0
+  Fl_Mode: 0
+  zeta_pc:
+  - 1.98858269
+  - 2.21321942
+  - 1.87619774
+  omega_pc:
+  - 0.04812676
+  - 0.1375616
+  - 0.45736522
+  U_pc:
+  - 12
+  - 17
+  - 23
+  zeta_vs: 0.85
+  omega_vs: 0.12
+  twr_freq: 2.485264
+  ptfm_freq: 0.42785151
+  Kp_float:
+  - -10.61096057
+  PA_Mode: 2
+  PA_CornerFreq: 3.14
+  PA_Damping: 0.707
+  U_ps:
+  - 3
+  - 5
+  - 7
+  - 9
+  - 10
+  - 11
+  - 15
+  - 20
+  - 25
+  ps_angles_pc:
+  - 0.021
+  - -0.0024
+  - -0.0143
+  - 0.037
+  - 0.037
+  - 0.06
+  - 0.135
+  - 0.2
+  - 0.25
+  DISCON:
+    Fl_Kp:
+    - -10.61096057
+    LoggingLevel: 2
+    Echo: 0
+    DLL_FileName: unused
+    DLL_InFile: unused
+    DLL_ProcName: DISCON
+    PF_Offsets:
+    - 0
+    - 0
+    - 0
+    CC_Group_N: 0
+    CC_GroupIndex:
+    - 0
+    CC_ActTau: 20
+    StC_Group_N: 0
+    StC_GroupIndex:
+    - 0
+    F_LPFType: 1
+    F_FlDamping: 1.0
+    IPC_ControlMode: 0
+    VS_ConstPower: 0
+    VS_ControlMode: 2
+    PC_ControlMode: 1
+    Y_ControlMode: 0
+    SS_Mode: 1
+    WE_Mode: 2
+    TD_Mode: 0
+    PwC_Mode: 0
+    ZMQ_Mode: 0
+    Ext_Mode: 0
+    AWC_Mode: 0
+    AWC_NumModes: 1
+    AWC_n:
+    - 1
+    AWC_harmonic:
+    - 1
+    AWC_freq:
+    - 0.05
+    AWC_amp:
+    - 1.0
+    AWC_clockangle:
+    - 0
+    interp_type: sigma
+    PS_Mode: 1
+    SD_Mode: 0
+    Flp_Mode: 0
+    OL_Mode: 0
+    PA_Mode: 0
+    F_LPFCornerFreq: 0.9
+    F_LPFDamping: 0
+    F_NotchType: 0
+    F_SSCornerFreq: 0.628
+    F_WECornerFreq: 0.20944
+    F_FlHighPassFreq: 0.01042
+    VS_PwrFiltF: 0.314
+    SD_CornerFreq: 0.41888
+    PC_MaxPit: 1.57
+    PC_MinPit: -0.08
+    PC_FinePit: -0.08
+    PC_MaxRat: 0.03491
+    PC_MinRat: -0.03491
+    PC_Switch: 0.105
+    PC_RefSpd: 0.60737458
+    VS_GenEff: 95.1
+    VS_MaxRat: 4500000
+    VS_MinTq: 0.0
+    VS_MinOMSpd: 0.19331
+    VS_RtPwr: 15000000.0
+    VS_RefSpd: 0.60737458
+    VS_RtTq: 25996270.2
+    VS_ArSatTq: 25996270.2
+    VS_TSRopt: 10.15
+    SS_VSGain: 1.0
+    SS_PCGain: 0.001
+    PS_BldPitchMin_N: 9
+    PS_WindSpeeds:
+    - 3
+    - 5
+    - 7
+    - 9
+    - 10
+    - 11
+    - 15
+    - 20
+    - 25
+    PS_BldPitchMin:
+    - 0.021
+    - -0.0024
+    - -0.0143
+    - 0.037
+    - 0.037
+    - 0.06
+    - 0.135
+    - 0.2
+    - 0.25
+    TRA_Mode: 1
+    TRA_ExclSpeed: 0.33189879187624965
+    TRA_ExclBand: 0.06637975837524994
+    TRA_RateLimit: 0.0060737458
+  TRA_Mode: 1
+turbine_params:
+  rotor_inertia: 896934155.40502
+  rated_rotor_speed: 0.64
+  v_min: 3.0
+  v_rated: 9.65
+  v_max: 25.0
+  max_pitch_rate: 0.035
+  max_torque_rate: 4500000.0
+  rated_power: 15000000.0
+  bld_edgewise_freq: 2.701
+  bld_flapwise_freq: 2.14
+  TSR_operational: 10
+linmodel_tuning:
+  type: none
+  linfile_path: none
+  lintune_outpath: lintune_outfiles
+  load_parallel: false
+  stability_margin: 0.1
+  omega_pc: {}

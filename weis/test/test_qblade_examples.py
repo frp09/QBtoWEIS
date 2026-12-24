@@ -22,10 +22,10 @@ Usage as a before/after regression check:
       before/after if you want to compare these by hand.
     - qblade_regression_scripts: scripts with a reviewed golden-value
       baseline, checked automatically via compare_regression_values() (the
-      same mechanism used by test_tower_fatigue_post.py). Currently just
-      08_tower_fatigue/run_weis_outer_loop_memory, since that's the example this PR's
-      tower-fatigue feature is built around and the one whose baseline has
-      actually been run and reviewed. To add another script here, or to
+      same mechanism used by test_tower_fatigue_post.py): the tower fatigue
+      outer loop (08) and the monopile and tower fatigue optimization (09),
+      the ones whose baseline has actually been run and reviewed. To add
+      another script here, or to
       re-baseline after an intentional change, run:
           python weis/test/test_qblade_examples.py --train
       and review the diff to the resulting .pkl file before committing it.
@@ -39,6 +39,7 @@ import sys
 import unittest
 import json
 from pathlib import Path
+from importlib.util import find_spec
 import yaml
 
 import numpy as np
@@ -61,8 +62,13 @@ qblade_light_scripts = [
     "07_iea15mw_rect/weis_driver",
     # 08_tower_fatigue/run_weis_outer_loop_memory is checked separately below, against a
     # reviewed golden-value baseline, since it's the example this PR's
-    # tower-fatigue feature is built around.
+    # tower-fatigue feature is built around. The same goes for 09_monopile_fatigue/weis_driver.
+    "10_med_floater_mooring/weis_driver",
 ]
+
+# Needs SONATA, which is not part of the standard environment
+if find_spec("SONATA") is not None:
+    qblade_light_scripts.append("11_sonata_blade/weis_driver")
 
 # Scripts with a reviewed golden-value baseline: {script: (output names to
 # check,)}. Add an entry here once you've run a script, looked at its
@@ -76,10 +82,28 @@ qblade_regression_scripts = {
         "towerse_post.constr_global_buckling",
         "towerse_post.constr_shell_buckling",
     ),
+    "09_monopile_fatigue/weis_driver": (
+        "fixedse.structural_mass",
+        "fixedse.structural_frequencies",
+        "tower_fatigue_post.constr_fatigue",
+        "monopile_fatigue_post.constr_fatigue",
+        "fixedse_post.constr_stress",
+        "fixedse_post.constr_global_buckling",
+        "fixedse_post.constr_shell_buckling",
+        "towerse_post.constr_stress",
+        "towerse_post.constr_global_buckling",
+        "towerse_post.constr_shell_buckling",
+    ),
 }
 
 
+def _regression_file(script):
+    return f"{script.split('/')[0]}_run_weis_regression_values.pkl"
+
+
 def _extract_regression_values(mod, output_names):
+    if hasattr(mod, "wt_opt"):
+        return {name: np.array(mod.wt_opt.get_val(name)) for name in output_names}
     state_file = mod.run_dir / "tower_fatigue_output_0" / "outer_state_0.json"
     with open(state_file, "r") as f:
         state = json.load(f)
@@ -88,8 +112,10 @@ def _extract_regression_values(mod, output_names):
 
 def _execute_regression_script(script):
     mod = execute_script(script, examples_root="qb_examples")
-    mod.run_outer_loop()
+    if hasattr(mod, "run_outer_loop"):
+        mod.run_outer_loop()
     return mod
+
 
 def _qblade_dll_available():
     dll_path = os.environ.get("QBLADE_DLL_PATH")
@@ -118,7 +144,7 @@ class TestQBladeExamples(unittest.TestCase):
                 values = _extract_regression_values(mod, output_names)
                 compare_regression_values(
                     [values],
-                    "08_tower_fatigue_run_weis_regression_values.pkl",
+                    _regression_file(script),
                     directory=this_dir,
                     tol=1e-4,
                 )
@@ -140,7 +166,7 @@ if __name__ == "__main__":
             values = _extract_regression_values(mod, output_names)
             compare_regression_values(
                 [values],
-                "08_tower_fatigue_run_weis_regression_values.pkl",
+                _regression_file(script),
                 directory=this_dir,
                 train=True,
             )

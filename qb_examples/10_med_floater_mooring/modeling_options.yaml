@@ -1,0 +1,295 @@
+# Set the QBLADE_DLL_PATH environment variable to the QBlade library, or add path2qb_dll to qblade_configuration
+# Short load cases to keep the example fast: use at least 600 s and the full set of wind and wave bins for design
+General:
+    verbosity: false
+    qblade_configuration:
+        flag: true
+        QB_run_mod: med_floater
+        QB_run_dir: opt_output/qblade_runs
+        qbtoweis_output_filter: QBtoWEIS_output_filter.txt
+        number_of_workers: 2
+        model_only: false
+        save_timeseries: true
+        save_iterations: true
+WISDEM:
+    RotorSE:
+        flag: true
+        n_span: 101
+        n_pitch_perf_surfaces: 10
+        n_tsr_perf_surfaces: 10
+        spar_cap_ss: Spar_Cap_SS
+        spar_cap_ps: Spar_Cap_PS
+        te_ss: TE_reinforcement_SS
+        te_ps: TE_reinforcement_PS
+        peak_thrust_shaving: false
+        thrust_shaving_coeff: 0.8
+        n_sector: 8
+        hubloss: true
+        tiploss: true
+        wakerotation: true
+        usecd: true
+        max_pitch_perf_surfaces: 30.0
+    DriveSE:
+        flag: true
+    TowerSE:
+        flag: true
+    BOS:
+        flag: false
+        plant_turbine_spacing: 7
+        plant_row_spacing: 7
+        commissioning_pct: 0.01
+        decommissioning_pct: 0.15
+        distance_to_substation: 1.0
+        distance_to_interconnection: 8.5
+        interconnect_voltage: 130.0
+        distance_to_site: 115.0
+        distance_to_landfall: 50.0
+        port_cost_per_month: 2000000.0
+        site_auction_price: 100000000.0
+        site_assessment_plan_cost: 1000000.0
+        site_assessment_cost: 25000000.0
+        construction_operations_plan_cost: 2500000.0
+        boem_review_cost: 0.0
+        design_install_plan_cost: 2500000.0
+        contingency: 316.0
+        construction_insurance: 44.0
+        construction_financing: 183.0
+        commissioning_cost_kW: 44.0
+        decommissioning_cost_kW: 58.0
+        construction_plan_cost: 1000000.0
+        installation_plan_cost: 250000.0
+    FixedBottomSE:
+        flag: false
+    FloatingSE:
+        flag: true
+    LCOE:
+        wake_loss_factor: 0.15
+        fixed_charge_rate: 0.056
+        bos_per_kW: 4053.0
+        opex_per_kW: 137.0
+        turbine_number: 40.0
+        labor_rate: 58.8
+        painting_rate: 30.0
+        blade_mass_cost_coeff: 15.674083690984547
+        hub_mass_cost_coeff: 3.9
+        pitch_system_mass_cost_coeff: 22.1
+        spinner_mass_cost_coeff: 11.1
+        lss_mass_cost_coeff: 11.9
+        bearing_mass_cost_coeff: 4.499999999999999
+        gearbox_mass_cost_coeff: 12.9
+        hss_mass_cost_coeff: 6.8
+        generator_mass_cost_coeff: 13.602512290385937
+        bedplate_mass_cost_coeff: 2.9
+        yaw_mass_cost_coeff: 8.3
+        converter_mass_cost_coeff: 18.8
+        transformer_mass_cost_coeff: 18.8
+        hvac_mass_cost_coeff: 124.0
+        cover_mass_cost_coeff: 5.7
+        elec_connec_machine_rating_cost_coeff: 41.85
+        platforms_mass_cost_coeff: 17.1
+        tower_mass_cost_coeff: 2.4838111408600816
+        controls_machine_rating_cost_coeff: 21.15
+        crane_cost: 12000.0
+        electricity_price: 0.04
+        reserve_margin_price: 120.0
+        capacity_credit: 0.0
+        benchmark_price: 0.071
+        gearbox_torque_cost: 50.0
+        flag: true
+QBlade:
+    flag: true
+    simulation:
+        Simulate: true
+        ADDCHANNELS: ['Aerodynamic Power [W]', 'Aerodynamic Thrust [N]', Reynolds, Axial Induction, Lift Coefficient, Drag Coefficient]
+        MODNEWTONITER: 1
+        DLCGenerator: true
+        TIMESTEP: 0.04
+        STOREFROM: 30.0
+        PRESCRIBETYPE: 0
+        ISOFFSHORE: 1
+        ADDDAMP: 20
+        ADDDAMPFACTOR: 10
+        STOREHYDRO: true
+        WAVESTRETCHING: 1
+        FLOAT_SURGE: 15
+        FLOAT_PITCH: 2
+    Aero:
+        ROTORTYPE: HAWT
+        INVERTEDFOILS: false
+        AFTabMod: 2
+    Main:
+        GLBGEOEPS: 0.2
+        DRTRDOF: false
+        DEF_OUT: true
+        BLD_1: [0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0]
+        BLD_2: [0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0]
+        BLD_3: [0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0]
+        TWR: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    Tower:
+        RAYLEIGHDMP: 0.0025
+        STIFFTUNER: 1.0
+        MASSTUNER: 1.0
+        DISC: 50
+    Blade:
+        beamdyn_file: MED-15-300_BD_Blade.dat
+        USERAYLEIGHDMP_ANISO: true
+        RAYLEIGHDMP_ANISO: [0.002931802, 0.00232101, 0.000757881, 0.0, 0.0, 0.0]
+        STIFFTUNER: 1.0
+        MASSTUNER: 1.0
+        DISCTYPE: 1
+        DISC: 50
+        BEAMTYPE: 2
+    Turbine:
+        CONTROLLERTYPE: 1
+        CONTROLLERFILE: libdiscon_ROSCO-2.9.0
+        DISCTYPE: 2
+        NUMPANELS: 40
+        WAKETYPE: 1
+        BEMSPEEDUP: 20
+        DYNSTALLTYPE: 2
+        UNSTEADYAERO: true
+        POLARDISC: 16
+        HIMMELSKAMP: true
+    QBladeOcean:
+        ISFLOATING: true
+        USEADVANCEDBUOYANCY: true
+        ADVANCEDBUOYANCY: 50.0
+        WAVEKINEVAL_MOR: 0
+        IsBuoy: 1
+        MCFC: 1
+        POTFLOW: false
+        override_morison_coefficients: true
+        DISCTYPE: 1
+        NUMFREQ: 10000
+        MemberName: [main_column, column1, column2, column3, Y_pontoon_upper1, Y_pontoon_upper2, Y_pontoon_upper3, Y_pontoon_lower1, Y_pontoon_lower2, Y_pontoon_lower3]
+        ElmDsc: [2.0, 2.0, 2.0, 2.0, 100.0, 100.0, 100.0, 4.0, 4.0, 4.0]
+        HydroCdN:
+            main_column: [0.6, 0.6]
+            column1: [0.6, 0.6]
+            column2: [0.6, 0.6]
+            column3: [0.6, 0.6]
+            Y_pontoon_upper1: [0.6, 0.6]
+            Y_pontoon_upper2: [0.6, 0.6]
+            Y_pontoon_upper3: [0.6, 0.6]
+            Y_pontoon_lower1: [2.0, 2.0]
+            Y_pontoon_lower2: [2.0, 2.0]
+            Y_pontoon_lower3: [2.0, 2.0]
+        HydroCaN:
+            main_column: [1.1, 1.1]
+            column1: [1.1, 1.1]
+            column2: [1.1, 1.1]
+            column3: [1.1, 1.1]
+            Y_pontoon_upper1: [1.1, 1.1]
+            Y_pontoon_upper2: [1.1, 1.1]
+            Y_pontoon_upper3: [1.1, 1.1]
+            Y_pontoon_lower1: [2.0, 2.0]
+            Y_pontoon_lower2: [2.0, 2.0]
+            Y_pontoon_lower3: [2.0, 2.0]
+        HydroCpN:
+            main_column: [1.0, 1.0]
+            column1: [1.0, 1.0]
+            column2: [1.0, 1.0]
+            column3: [1.0, 1.0]
+            Y_pontoon_upper1: [1.0, 1.0]
+            Y_pontoon_upper2: [1.0, 1.0]
+            Y_pontoon_upper3: [1.0, 1.0]
+            Y_pontoon_lower1: [1.0, 1.0]
+            Y_pontoon_lower2: [1.0, 1.0]
+            Y_pontoon_lower3: [1.0, 1.0]
+        HydroCdNy:
+            Y_pontoon_lower1: [2.0, 2.0]
+            Y_pontoon_lower2: [2.0, 2.0]
+            Y_pontoon_lower3: [2.0, 2.0]
+        HydroCaNy:
+            Y_pontoon_lower1: [2.0, 2.0]
+            Y_pontoon_lower2: [2.0, 2.0]
+            Y_pontoon_lower3: [2.0, 2.0]
+        HydroCpNy:
+            Y_pontoon_lower1: [1.0, 1.0]
+            Y_pontoon_lower2: [1.0, 1.0]
+            Y_pontoon_lower3: [1.0, 1.0]
+        HydroCdA:
+            main_column: [4.0, 0.0]
+            column1: [4.0, 0.0]
+            column2: [4.0, 0.0]
+            column3: [4.0, 0.0]
+            Y_pontoon_upper1: [0.0, 0.0]
+            Y_pontoon_upper2: [0.0, 0.0]
+            Y_pontoon_upper3: [0.0, 0.0]
+            Y_pontoon_lower1: [0.0, 0.0]
+            Y_pontoon_lower2: [0.0, 0.0]
+            Y_pontoon_lower3: [0.0, 0.0]
+        HydroCaA:
+            main_column: [1.0, 1.0]
+            column1: [1.0, 1.0]
+            column2: [1.0, 1.0]
+            column3: [1.0, 1.0]
+            Y_pontoon_upper1: [0.0, 0.0]
+            Y_pontoon_upper2: [0.0, 0.0]
+            Y_pontoon_upper3: [0.0, 0.0]
+            Y_pontoon_lower1: [0.0, 0.0]
+            Y_pontoon_lower2: [0.0, 0.0]
+            Y_pontoon_lower3: [0.0, 0.0]
+        HydroCpA:
+            main_column: [1.0, 1.0]
+            column1: [1.0, 1.0]
+            column2: [1.0, 1.0]
+            column3: [1.0, 1.0]
+            Y_pontoon_upper1: [0.0, 0.0]
+            Y_pontoon_upper2: [0.0, 0.0]
+            Y_pontoon_upper3: [0.0, 0.0]
+            Y_pontoon_lower1: [0.0, 0.0]
+            Y_pontoon_lower2: [0.0, 0.0]
+            Y_pontoon_lower3: [0.0, 0.0]
+        MOO_Sensors_RelPos: [0.0, 0.5, 1.0]
+DLC_driver:
+    metocean_conditions:
+        wind_speed: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+        wave_height_NSS: [0.2386, 0.288, 0.3427, 0.4008, 0.4617, 0.5248, 0.5899, 0.657, 0.726, 0.7967, 0.8691, 0.9431, 1.0186, 1.0957, 1.1741, 1.254, 1.3351, 1.4175, 1.501, 1.5857, 1.6716, 1.7584, 1.8463, 1.9351, 2.0248]
+        wave_period_NSS: [3.3787, 3.5191, 3.6579, 3.7915, 3.9198, 4.0436, 4.1637, 4.2808, 4.3956, 4.5086, 4.6202, 4.7306, 4.8401, 4.9487, 5.0565, 5.1637, 5.2702, 5.376, 5.4811, 5.5856, 5.6894, 5.7925, 5.8948, 5.9964, 6.0972]
+        wave_height_fatigue: [0.2386, 0.288, 0.3427, 0.4008, 0.4617, 0.5248, 0.5899, 0.657, 0.726, 0.7967, 0.8691, 0.9431, 1.0186, 1.0957, 1.1741, 1.254, 1.3351, 1.4175, 1.501, 1.5857, 1.6716, 1.7584, 1.8463, 1.9351, 2.0248]
+        wave_period_fatigue: [3.3787, 3.5191, 3.6579, 3.7915, 3.9198, 4.0436, 4.1637, 4.2808, 4.3956, 4.5086, 4.6202, 4.7306, 4.8401, 4.9487, 5.0565, 5.1637, 5.2702, 5.376, 5.4811, 5.5856, 5.6894, 5.7925, 5.8948, 5.9964, 6.0972]
+        wave_height_SSS: [3.5891, 4.2109, 4.6907, 5.1002, 5.4634, 5.7965, 6.1064, 6.4025, 6.6854, 6.9572, 7.2175, 7.464, 7.6925, 7.9012, 8.0866, 8.2448, 8.3698, 8.4556, 8.5011, 8.5024, 8.4546, 8.3463, 8.1817, 7.9549, 7.6537]
+        wave_period_SSS: [7.6236, 8.141, 8.5153, 8.8202, 9.0807, 9.3122, 9.5217, 9.717, 9.8995, 10.0712, 10.2325, 10.3827, 10.5196, 10.643, 10.7512, 10.8426, 10.9141, 10.963, 10.9887, 10.9895, 10.9624, 10.9007, 10.8062, 10.6745, 10.4965]
+        wave_height_1: 5.170767567356128
+        wave_period_1: 10.490854203289
+        wave_height_50: 8.510753057090517
+        wave_period_50: 13.45914085288403
+    DLCs:
+    -   DLC: Custom
+        n_seeds: 1
+        transient_time: 30.0
+        analysis_time: 60.0
+        wind_speed: [8.0, 12.0]
+        wave_height: [0.7, 1.6]
+        wave_period: [4.5, 5.8]
+        wave_heading: [0.0, 0.0]
+        probabilities: [0.6, 0.4]
+        turbulent_wind:
+            HubHt: 184.0
+            GridHeight: 350.0
+            GridWidth: 350.0
+            Clockwise: true
+            RefHt: 184.0
+            PLExp: 0.14
+            IECturbc: -1
+            IEC_WindType: NTM
+ROSCO:
+    tuning_yaml: MED-15-300_ROSCO.yaml
+Environment:
+    air_density: 1.225
+    air_dyn_viscosity: 1.81e-05
+    weib_shape_parameter: 2.0
+    air_speed_sound: 340.0
+    shear_exp: 0.0
+    water_density: 1025.0
+    water_dyn_viscosity: 0.0013351
+    soil_shear_modulus: 140000000.0
+    soil_poisson: 0.4
+    water_depth: 200.0
+    significant_wave_height: 0.85
+    significant_wave_period: 5.55
+    gravity: 9.80665
+    air_pressure: 103500.0
+    air_vapor_pressure: 1700.0
+    V_mean: 0.0
