@@ -4,6 +4,7 @@ Convert a windIO 1.0 turbine file (WEIS 1.x, WISDEM 3.x) to windIO 2.1 (WEIS 2.x
 The conversion itself is done by the converter of the windIO package. This script corrects what that converter
 loses or changes without a warning, so that WISDEM 4.x sees the same turbine as WISDEM 3.x:
     - layers with a start (or end) position and a width: WISDEM 4.x cannot combine them, the other end is computed
+    - layers with start, end and width: start and end are kept as they are, WISDEM 3.x used the width instead of the end
     - layers with a width that are fixed at the trailing edge: the reference to their other end is missing
     - polars at several Reynolds numbers: kept together as one configuration
     - rotor diameter: in windIO 2 it is multiplied by the cosine of the cone angle, the blade length stays the same
@@ -62,7 +63,7 @@ def section_perimeter(blade, airfoils, grid):
 
 
 def convert_layer_widths(turbine):
-    """Replace the width of the layers by their start and end position, as computed by WISDEM 3.x"""
+    """Replace the width of the layers by their start and end position, as computed by WISDEM 3.x, unless both are given"""
     blade = turbine["components"]["blade"]
     for layer in blade["internal_structure_2d_fem"]["layers"]:
         # Same priority as WISDEM 3.x: offset and rotation, midpoint at the leading or trailing edge, start or end position
@@ -74,7 +75,12 @@ def convert_layer_widths(turbine):
         if "width" not in layer or has_offset or has_midpoint or is_fixed or not (has_start or has_end):
             continue
 
-        # The start position has priority over the end position
+        # Both positions are given: they are the layup that SONATA uses, the width is redundant
+        if has_start and has_end:
+            for key in ["width", "midpoint_nd_arc", "offset_y_pa", "rotation"]:
+                layer.pop(key, None)
+            continue
+
         known, other, sign = ("start_nd_arc", "end_nd_arc", 1.0) if has_start else ("end_nd_arc", "start_nd_arc", -1.0)
         grid = np.array(layer["width"]["grid"])
         position = np.interp(grid, layer[known]["grid"], layer[known]["values"])

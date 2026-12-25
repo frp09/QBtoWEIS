@@ -46,6 +46,16 @@ class TestWindIOConversion(unittest.TestCase):
         self.assertNotIn("width", start)
         self.assertIn("width", fixed)  # converted by windIO
 
+    def test_layer_start_and_end(self):
+        """Start and end position are kept when both are given, also if the width does not match"""
+        turbine = make_turbine()
+        layer = turbine["components"]["blade"]["internal_structure_2d_fem"]["layers"][0]
+        layer["end_nd_arc"] = {"grid": [0.0, 1.0], "values": [0.3, 0.25]}
+        convert_layer_widths(turbine)
+        self.assertEqual(layer["start_nd_arc"]["values"], [0.2, 0.2])
+        self.assertEqual(layer["end_nd_arc"]["values"], [0.3, 0.25])
+        self.assertNotIn("width", layer)
+
     def test_mooring_diameter(self):
         lines = [{"type": "chain", "diameter": 0.1}, {"type": "chain_stud", "diameter": 0.1}, {"type": "custom", "diameter": 0.1}]
         convert_mooring({"components": {"mooring": {"line_types": lines}}})
