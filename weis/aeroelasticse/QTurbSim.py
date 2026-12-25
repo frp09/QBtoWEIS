@@ -21,7 +21,8 @@ import time
 import sys
 import numpy as np
 import concurrent.futures
-from weis.aeroelasticse.FAST_wrapper import Turbsim_wrapper
+# Not through the weis package, which would start MPI a second time when WEIS runs with MPI
+from FAST_wrapper import Turbsim_wrapper
 
 # Set thread limits before running anything to prevent oversubscription of cores
 os.environ["OMP_NUM_THREADS"] = "1"

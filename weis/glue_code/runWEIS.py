@@ -177,6 +177,10 @@ def run_weis(fname_wt_input, fname_modeling_options, fname_opt_options,
 
                 myopt.opt["recorder"]["file_name"] = next_recorder_file
 
+        # The controller inputs reach OpenFAST and QBlade through the modeling options and not through OpenMDAO connections.
+        # Run all components in every iteration, otherwise OpenMDAO skips the controller tuning with most of the solvers
+        wt_opt.options['group_by_pre_opt_post'] = False
+
         # If at least one of the design variables is active, setup an optimization
         if opt_options['opt_flag']:
             wt_opt = myopt.set_driver(wt_opt)

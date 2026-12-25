@@ -75,7 +75,7 @@ def qblade_sil(QBlade_dll, QBLADE_runDirectory, sim, channels, store_qprs, out_f
 
 def run_qblade_sil(QBlade_dll, QBLADE_runDirectory, channels, number_of_workers, store_qprs, out_file_format, qb_inumber, cl_devices, cl_group_size):
     
-    clear_and_delete_temp(QBlade_dll)  # delete TEMP folder within QBlade directory to prevent unnecessary data clogging
+    clear_old_temp(QBlade_dll)  # delete old folders in TEMP within QBlade directory to prevent unnecessary data clogging
 
     simulations = sorted([os.path.join(QBLADE_runDirectory, f) for f in os.listdir(QBLADE_runDirectory) if f.endswith('.sim')])
 
@@ -346,37 +346,16 @@ def handle_remove_error(func, path, exc_info):
     except Exception as e:
         print(f"Failed to remove {path}: {e}")
 
-def clear_and_delete_temp(qblade_dll):
-    """Removes the read-only attribute, clears TEMP folder contents, and deletes it."""
-    qblade_dir = os.path.dirname(qblade_dll)
-    temp_path = os.path.join(qblade_dir, "TEMP")
+def clear_old_temp(qblade_dll, max_age=7*24*3600.):
+    """Removes what crashed runs left in the TEMP folder. Recent folders can belong to another MPI rank or QBlade run."""
+    temp_path = os.path.join(os.path.dirname(qblade_dll), "TEMP")
 
-    if os.path.exists(temp_path) and os.path.isdir(temp_path):
-        try:
-            # Remove all files and subdirectories first
-            for root, dirs, files in os.walk(temp_path, topdown=False):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    try:
-                        os.chmod(file_path, stat.S_IWRITE)  # Remove read-only attribute
-                        os.remove(file_path)  # Delete file
-                    except Exception as e:
-                        print(f"Failed to delete file {file_path}: {e}")
-                        
-                for dir in dirs:
-                    dir_path = os.path.join(root, dir)
-                    try:
-                        os.chmod(dir_path, stat.S_IWRITE)  # Remove read-only attribute
-                        os.rmdir(dir_path)  # Remove empty directory
-                    except Exception as e:
-                        print(f"Failed to delete directory {dir_path}: {e}")
+    if os.path.isdir(temp_path):
+        for name in os.listdir(temp_path):
+            path = os.path.join(temp_path, name)
+            if os.path.isdir(path) and time.time() - os.path.getmtime(path) > max_age:
+                shutil.rmtree(path, onexc=handle_remove_error)
 
-            # Now delete the TEMP folder itself, using onexc to handle errors
-            shutil.rmtree(temp_path, onexc=handle_remove_error)
-            print("TEMP folder successfully deleted.")
-        except Exception as e:
-            print(f"Failed to delete TEMP folder: {e}")
-        
 if __name__ == "__main__":
     
     QBlade_dll = sys.argv[1]
