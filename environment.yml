@@ -27,7 +27,7 @@ dependencies:
   #- pyoptsparse
   - pydoe
   - pyarrow
-  - rosco==2.10.5
+  - rosco>=2.10.4,<2.10.6  # 2.10.5 has no build for Windows with Python 3.12, 2.10.6 needs openfast-io 5
   - trimesh
   - windio==2.1.1
   - wisdem==4.3.0  # keep in step with the WEIS glue code
