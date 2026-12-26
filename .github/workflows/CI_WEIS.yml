@@ -8,6 +8,8 @@ jobs:
   build:
     name: Build (${{ matrix.os }} Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    env:
+      UCX_TLS: self,sm,tcp  # MPICH cannot start on some ubuntu runners with the other transports (exit code 143)
 
     defaults:
         run:
@@ -125,6 +127,16 @@ jobs:
           head -n 5 02_generate_openfast_model_for_dlcs/iea15_semi_driver.py   # check that the sed command worked       
 
         
+      # Informative only, pytest hides the message if MPI cannot start
+      - name: Check that MPI starts
+        if: contains( matrix.os, 'ubuntu')
+        run: |
+          start="from mpi4py import MPI; print('MPI started')"
+          for opt in UCX_TLS=all UCX_TLS=self,sm,tcp MPIR_CVAR_CH4_NETMOD=ofi; do
+            echo "$opt"
+            env $opt python -c "$start" 2>&1 | tail -n 15 || true
+          done
+
       # Run all tests within WEIS, but not computationally expensive examples
       - name: Run tests within WEIS
         if: false == contains( matrix.os, 'ubuntu') || contains( github.event_name, 'push')
@@ -132,20 +144,6 @@ jobs:
           PYTHONUNBUFFERED: 1  # keep the output if the process is killed
         run: |
           pytest -p no:warnings --disable-warnings --cov=weis weis
-
-      # Temporary: the ubuntu tests are sometimes killed (exit code 143) within seconds, find out by which process
-      - name: Trace the signals if the tests failed
-        if: failure() && contains( matrix.os, 'ubuntu')
-        env:
-          PYTHONUNBUFFERED: 1
-        run: |
-          sudo apt install -y strace
-          for i in 1 2 3; do
-            timeout 60 strace -f -tt -s 300 -o trace_$i.txt -e trace=execve,kill,tkill,tgkill,exit_group python -X faulthandler -m pytest -p no:warnings --collect-only -q weis > out_$i.txt 2>&1 && echo "exit 0" || echo "exit $?"
-            tail -n 15 out_$i.txt
-            grep -E "SIGTERM|SIGKILL|SIGSEGV|SIGABRT|kill\(" trace_$i.txt | tail -n 30 || true
-            grep execve trace_$i.txt | grep -v ENOENT | tail -n 30 || true
-          done
 
       # Run long tests in on pull request
       - name: Run exhaustive
