@@ -183,7 +183,7 @@ class SONATA_WEIS(ExplicitComponent):
         with open(filename, 'wb') as file:              #write SONATA blade dictionary in pickle format
             pickle.dump(sonata_blade_dict, file)
 
-        filename = filename.replace('p', 'yaml')        #write SONATA blade dictionary in yaml format
+        filename = os.path.splitext(filename)[0] + '.yaml'        #write SONATA blade dictionary in yaml format
         IO.write_yaml(sonata_blade_dict, filename)
 
         #with open(filename, 'w') as file:              #write SONATA blade dictionary in json format
