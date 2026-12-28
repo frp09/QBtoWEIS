@@ -291,6 +291,13 @@ class QBLADELoadCases(ExplicitComponent):
             self.add_input('platform_total_center_of_mass', val=np.zeros(3),    units='m')
             self.add_input('platform_I_total',              val=np.zeros(6),    units='kg*m**2')
             self.add_input('platform_displacement',         val=1.0,            units='m**3', desc='Volumetric platform displacement')
+            # only connected if qblade_configuration: export_variable_ballast = False
+            self.add_input('platform_hull_mass',            val=0.0,            units='kg', desc='Hull + transition piece mass, without ballast')
+            self.add_input('platform_ballast_mass',         val=0.0,            units='kg', desc='Permanent ballast mass')
+            self.add_input('platform_hull_center_of_mass',  val=np.zeros(3),    units='m', desc='CoG of hull + permanent ballast + transition piece')
+            self.add_input('platform_I_hull',               val=np.zeros(6),    units='kg*m**2', desc='Inertia of hull + permanent ballast + transition piece about platform_hull_center_of_mass')
+            self.add_input('variable_ballast_mass',         val=0.0,            units='kg', desc='Variable ballast computed by FloatingSE to balance the platform')
+            self.add_input('variable_center_of_mass',       val=np.zeros(3),    units='m', desc='CoG of the variable ballast')
             self.add_input("platform_nodes",                NULL * np.ones((NNODES_MAX, 3)), units="m")
             self.add_input("platform_elem_n1",              NULL * np.ones(NELEM_MAX, dtype=np.int_))
             self.add_input("platform_elem_n2",              NULL * np.ones(NELEM_MAX, dtype=np.int_))
@@ -496,6 +503,8 @@ class QBLADELoadCases(ExplicitComponent):
         if modopt["flags"]["mooring"]:
             self.add_output("Max_MoorLineTension", val=np.zeros(self.n_mooring_lines), units="N", desc="Maximum tension in each mooring line")
             self.add_output("moor_axial_load_ratio", val=np.zeros(self.n_mooring_lines), desc="ULS axial load utilization of each mooring line")
+            self.add_output("DEL_MoorTen", val=np.zeros(self.n_mooring_lines), units="N", desc="Weighted damage equivalent tension of each mooring line (S-N slope 3), maximum of both line ends")
+            self.add_output("DEL_MoorTen_ratio", val=np.zeros(self.n_mooring_lines), desc="DEL_MoorTen / breaking load of each mooring line; compares designs, not a lifetime check")
             if self.mooring_fatigue_active:
                 fatigue_shape = (self.n_mooring_lines, len(self.mooring_fatigue_stations))
                 self.add_output("mooring_fatigue_load_sum", val=np.zeros(fatigue_shape), desc="Annual probability-weighted sum of rainflow tension ranges raised to tn_m; frozen load-side fatigue quantity.")
@@ -807,8 +816,22 @@ class QBLADELoadCases(ExplicitComponent):
         if qb_vt['QSim']['TMax'] > 0:
             qb_vt['QSim']['NUMTIMESTEPS'] = int(qb_vt['QSim']['TMax'] / qb_vt['QSim']['TIMESTEP'])
 
+        # Floating platform mass properties: FloatingSE's balanced total (default) or hull + permanent ballast only
+        if modopt['flags']['floating'] and not modopt['General']['qblade_configuration']['export_variable_ballast']:
+            ptfm_mass = float(inputs['platform_hull_mass'][0] + inputs['platform_ballast_mass'][0])
+            ptfm_cog  = inputs['platform_hull_center_of_mass']
+            ptfm_iner = inputs['platform_I_hull']
+            logger.info(f"QBlade platform without variable ballast: mass {ptfm_mass:.6e} kg "
+                        f"(hull {float(inputs['platform_hull_mass'][0]):.6e} kg, permanent ballast {float(inputs['platform_ballast_mass'][0]):.6e} kg), "
+                        f"CoG {np.round(ptfm_cog, 4).tolist()} m. Not exported (balance check): FloatingSE variable ballast "
+                        f"{float(inputs['variable_ballast_mass'][0]):.6e} kg at {np.round(inputs['variable_center_of_mass'], 4).tolist()} m")
+        else:
+            ptfm_mass = float(inputs['platform_mass'][0])
+            ptfm_cog  = inputs['platform_total_center_of_mass']
+            ptfm_iner = inputs['platform_I_total']
+
         twr_top_height = float(inputs['hub_height'][0]) - float(inputs['distance_tt_hub'][0])
-        tower_base_height = max(float(inputs['tower_base_height']), float(inputs["platform_total_center_of_mass"][2]))
+        tower_base_height = max(float(inputs['tower_base_height']), float(ptfm_cog[2]))
 
         qb_vt['Main']['TurbineName'] = modopt['General']['qblade_configuration']['QB_run_mod']        
         # if discrete_inputs['rotor_orientation'] == 'upwind':
@@ -1287,8 +1310,8 @@ class QBLADELoadCases(ExplicitComponent):
 
             elif modopt['flags']['floating']: 
                 qb_vt['QBladeOcean']['ISFLOATING']  =  True
-                qb_vt['QBladeOcean']['SUB_MASS']    =  float(inputs["platform_mass"])
-                qb_vt['QBladeOcean']['SUB_INER']    = inputs["platform_I_total"][0:3]
+                qb_vt['QBladeOcean']['SUB_MASS']    = ptfm_mass
+                qb_vt['QBladeOcean']['SUB_INER']    = ptfm_iner[0:3]
                 qb_vt['QBladeOcean']['SUB_HYDROADDEDMASS'] = np.vstack( tuple([qb_vt['QBladeOcean']['SUB_HYDROADDEDMASS'+str(m+1)] for m in range(6)]) )
                 qb_vt['QBladeOcean']['SUB_HYDROSTIFFNESS'] = np.vstack( tuple([qb_vt['QBladeOcean']['SUB_HYDROSTIFFNESS'+str(m+1)] for m in range(6)]) )
                 qb_vt['QBladeOcean']['SUB_HYDRODAMPING'] = np.vstack( tuple([qb_vt['QBladeOcean']['SUB_HYDRODAMPING'+str(m+1)] for m in range(6)]) )
@@ -1482,7 +1505,7 @@ class QBLADELoadCases(ExplicitComponent):
                     qb_vt['QBladeOcean']['USE_EXCITATION'] = True
                     qb_vt['QBladeOcean']['STATICBUOYANCY'] = True                
 
-                qb_vt['QBladeOcean']['REF_COG_POS']         = inputs['platform_total_center_of_mass']
+                qb_vt['QBladeOcean']['REF_COG_POS']         = ptfm_cog
                 qb_vt['QBladeOcean']['TP_INTERFACE_POS']    = inputs['transition_node'] # this is a seperate input in the substructure file required in QBladeOcean
 
                 if not qb_vt['QBladeOcean']['IsBuoy'] and len(qb_vt['QBladeOcean']['POT_HST_FILE']) > 0:
@@ -2253,6 +2276,12 @@ class QBLADELoadCases(ExplicitComponent):
                             magnitude_channels[f'M1N1{s}{k}K{x}e'] = [f'{x}_l {k}. SUB_member_0 pos 0.000'] if x=='Z' else [f'X_l {k}. SUB_member_0 pos 0.000', f'Y_l {k}. SUB_member_0 pos 0.000']
 
             # X_l For. SUB_member_{member-1} pos {rel_member_pos:.3f}
+
+            # Mooring line tension fatigue (S-N slope m = 3, as DNV-OS-E301 for chain), both line ends
+            for i in range(self.n_mooring_lines):
+                for end in ('Floater', 'Ground'):
+                    fatigue_channels[f"Abs. For. MOO line{i+1} - {end}"] = FatigueParams(slope=3)
+
             qblade.fatigue_channels   = fatigue_channels
             qblade.magnitude_channels = magnitude_channels
             self.la = LoadsAnalysis(
@@ -2390,7 +2419,7 @@ class QBLADELoadCases(ExplicitComponent):
             if modopt['flags']['floating']:
                 channels_out += ["NP Trans. X_g [m]", "NP Trans. Y_g [m]", "NP Trans. Z_g [m]", "NP Roll X_l [deg]", "NP Pitch Y_l [deg]", "NP Yaw Z_l [deg]"]
                 channels_out += [f'X_l Mean Tension MOO line{i+1} [N]' for i in range(self.n_mooring_lines)]
-                channels_out += [f'Abs. For. MOO line{i+1} - Floater [N]' for i in range(self.n_mooring_lines)]
+                channels_out += [f'Abs. For. MOO line{i+1} - {end} [N]' for i in range(self.n_mooring_lines) for end in ('Floater', 'Ground')]
                 
                 # Axial mooring forces required for fatigue analysis
                 if self.mooring_fatigue_active:
@@ -2624,8 +2653,6 @@ class QBLADELoadCases(ExplicitComponent):
                     if self.mooring_fatigue_active:
                         outputs = self.get_mooring_fatigue_load_sum(summary_stats, chan_time, outputs, dlc_generator, failed_sim_ids)
 
-                    outputs = self._update_mooring_constraints(inputs, outputs)
-
                 except Exception as e:
                     logger.error(f"[MOORING LOADING] Error in mooring post-processing: {e}", exc_info=True)
                     raise
@@ -2640,6 +2667,9 @@ class QBLADELoadCases(ExplicitComponent):
                 logger.error(f"[AEP] Unexpected error in calculate_AEP: {e}", exc_info=True)
 
             outputs = self.get_weighted_DELs(DELs, damage, discrete_inputs, outputs, dlc_generator, failed_sim_ids)
+
+            if modopt['flags']['mooring']:
+                outputs = self._update_mooring_constraints(inputs, outputs)
             
             outputs = self.get_control_measures(summary_stats, chan_time, inputs, outputs)
 
@@ -2851,6 +2881,8 @@ class QBLADELoadCases(ExplicitComponent):
         # Preserve the dev-tst benchmark policy:
         #
         # - if DLC 1.2 / 6.4 / 7.2 are present, use only those;
+        # - otherwise, if DLC 1.1 is present, use only that, so that
+        #   ultimate-load DLCs (e.g. 1.6, 6.1) do not count as fatigue;
         # - otherwise use all generated DLC cases;
         # - use one URef for every actual generated case;
         # - calculate Weibull weights and normalize them.
@@ -2872,6 +2904,9 @@ class QBLADELoadCases(ExplicitComponent):
 
             # Same standard fatigue-DLC selection used by dev-tst.
             standard_fatigue_ids = [i for i, case in enumerate(dlc_generator.cases) if case.label in ['1.2', '6.4', '7.2']]
+
+            if not standard_fatigue_ids:
+                standard_fatigue_ids = [i for i, case in enumerate(dlc_generator.cases) if case.label == '1.1']
 
             if standard_fatigue_ids:
                 selected_ids = standard_fatigue_ids
@@ -2969,6 +3004,10 @@ class QBLADELoadCases(ExplicitComponent):
         outputs['DEL_YtbMom'] = DELs['YtbMom']
         outputs['DEL_ZtbMom'] = DELs['ZtbMom']
         outputs['DEL_TwrBsMyt_ratio'] = DELs['TwrBsM'] / self.options['opt_options']['constraints']['control']['DEL_TwrBsMyt']['max']
+
+        # Mooring line tension DELs, maximum of both line ends (kN -> N)
+        for i in range(self.n_mooring_lines):
+            outputs['DEL_MoorTen'][i] = 1.0e3 * max(DELs[f"Abs. For. MOO line{i+1} - {end}"] for end in ('Floater', 'Ground'))
 
         # Compute total fatigue damage in spar caps at blade root and
         # trailing edge at maximum chord location.
@@ -3249,6 +3288,7 @@ class QBLADELoadCases(ExplicitComponent):
         # Existing ULS constraint: load frozen, current resistance updated.
         gamma = 2.4
         outputs["moor_axial_load_ratio"] = (gamma * np.asarray(outputs["Max_MoorLineTension"]) / mbl_n)
+        outputs["DEL_MoorTen_ratio"] = np.asarray(outputs["DEL_MoorTen"]) / mbl_n
 
         if not self.mooring_fatigue_active:
             return outputs
@@ -3596,14 +3636,10 @@ class QBLADELoadCases(ExplicitComponent):
         outputs['Max_PtfmPitch']  = np.max(sum_stats['NP Pitch Y_l']['max'])
         outputs['Mean_PtfmPitch']  = np.max(sum_stats['NP Pitch Y_l']['mean'])
 
-        max_offset_ts = 0 #modfied, added
-        outputs['Max_Offset'] = 0 #modfied, added
-        
-        # Max platform offset        
-        for timeseries in chan_time:
-            max_offset_ts = np.sqrt(timeseries['NP Trans. X_g']**2 + timeseries['NP Trans. Y_g']**2).max()
-            outputs['Max_Offset'] = max(outputs['Max_Offset'], max_offset_ts)  #modfied
-            
+        # Max platform offset over the runs of this evaluation (the previous output value must not enter:
+        # OpenMDAO keeps outputs between compute calls, which made this a running maximum over all evaluations)
+        outputs['Max_Offset'] = max(np.sqrt(ts['NP Trans. X_g']**2 + ts['NP Trans. Y_g']**2).max() for ts in chan_time)
+
         return outputs
 
     def calc_fractional_curved_length(self, control_points):

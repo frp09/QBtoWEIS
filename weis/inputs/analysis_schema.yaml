@@ -483,6 +483,17 @@ properties:
                                 minimum: 0.0
                                 maximum: 1.e+8
                                 unit: kN*m
+                    AEP:
+                        type: object
+                        description: Minimum annual energy production from the aeroelastic simulations (OpenFAST or QBlade). Constraint AEP >= min, scaled by min.
+                        default: {}
+                        properties:
+                            flag: *flag
+                            min:
+                                type: number
+                                default: 1.0
+                                minimum: 0.0
+                                unit: kWh
                     nacelle_acceleration:
                         type: object
                         description: Maximum Nacelle IMU accelleration magnitude, i.e., sqrt(NcIMUTAxs^2 + NcIMUTAys^2 + NcIMUTAzs^2). Can be computed in both RAFT and OpenFAST.  The higher fidelity option will be used when active. 
@@ -541,6 +552,17 @@ properties:
                                 minimum: 0.0
                                 maximum: 20000.0
                                 unit: m
+                    DEL_MoorTen_ratio:
+                        type: object
+                        default: {}
+                        description: Relative fatigue load for comparing designs (QBlade), damage equivalent tension divided by the breaking load of each mooring line. Not a lifetime check, use mooring_fatigue for that. Uses the Custom DLCs if present, otherwise DLC 1.2, 6.4 and 7.2, then 1.1, then all cases.
+                        properties:
+                            flag: *flag
+                            max:
+                                type: number
+                                default: 1.0
+                                minimum: 0.0
+                                unit: none
             damage:
                 type: object
                 default: {}
@@ -584,7 +606,7 @@ properties:
                                 description: Upper bound on monopile_fatigue_post.constr_fatigue.
                     mooring_fatigue:
                         type: object
-                        description: Mooring chain tension-tension fatigue constraint using T-N curves and Miner's rule.
+                        description: Lifetime fatigue damage of the mooring lines (chain) using T-N curves and Miner's rule. Requires Custom DLCs with probabilities.
                         default: {}
                         properties:
                             flag: *flag

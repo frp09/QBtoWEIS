@@ -351,9 +351,16 @@ class PoseOptimizationWEIS(PoseOptimization):
         if control_constraints['DEL_TwrBsMyt']['flag']:
             if self.modeling['OpenFAST']['flag'] != True and self.modeling['QBlade']['flag'] != True:
                 raise Exception('Please turn on the call to OpenFAST or QBlade if you are trying to optimize Max_TwrBsMyt constraints.')
-            wt_opt.model.add_constraint(f'{self.floating_solve_component}.DEL_TwrBsMyt_ratio', 
+            wt_opt.model.add_constraint(f'{self.floating_solve_component}.DEL_TwrBsMyt_ratio',
                 upper = 1.0)
-            
+
+        # AEP from the aeroelastic simulations, scaled by the bound so the optimizer sees O(1)
+        if control_constraints['AEP']['flag']:
+            if self.modeling['OpenFAST']['flag'] != True and self.modeling['QBlade']['flag'] != True:
+                raise Exception('Please turn on the call to OpenFAST or QBlade if you are trying to optimize with the AEP constraint.')
+            wt_opt.model.add_constraint(f'{self.ae_solve_component}.AEP',
+                lower = control_constraints['AEP']['min'], ref = control_constraints['AEP']['min'])
+
         # Blade pitch travel
         if control_constraints['avg_pitch_travel']['flag']:
             if self.modeling['OpenFAST']['flag'] != True and self.modeling['QBlade']['flag'] != True:
@@ -388,7 +395,16 @@ class PoseOptimizationWEIS(PoseOptimization):
                 f'{self.floating_solve_component}.Max_Offset',
                 upper = self.opt['constraints']['floating']['Max_Offset']['max']
                 )
-                
+
+        # Mooring line tension DEL / breaking load (QBlade), scaled by the bound so the optimizer sees O(1)
+        if self.opt['constraints']['floating'].get('max_MoorTen_ratio', {}).get('flag', False):
+            raise ValueError('The constraint max_MoorTen_ratio is not available. The peak tension of each mooring line is in aeroelastic_qblade.moor_axial_load_ratio.')
+        del_moor_constraint = self.opt['constraints']['floating']['DEL_MoorTen_ratio']
+        if del_moor_constraint['flag']:
+            if not self.modeling['QBlade']['flag'] or not self.modeling['flags']['mooring']:
+                raise ValueError('The constraint DEL_MoorTen_ratio requires QBlade and the mooring model.')
+            wt_opt.model.add_constraint('aeroelastic_qblade.DEL_MoorTen_ratio', upper=del_moor_constraint['max'], ref=del_moor_constraint['max'])
+
         # Tower constraints
         tower_opt = self.opt["design_variables"]["tower"]
         tower_constr = self.opt["constraints"]["tower"]

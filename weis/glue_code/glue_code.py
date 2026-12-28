@@ -1122,6 +1122,16 @@ class WindPark(om.Group):
             self.add_subsystem('aeroelastic_qblade',       QBLADELoadCases(modeling_options = modeling_options, opt_options = opt_options, wt_init = wt_init, cache=opt_options.get('cache', None)))
             self.add_subsystem('stall_check_of',           NoStallConstraint(modeling_options = modeling_options))
 
+            # Platform hull + mooring mass, e.g. as objective when hull and mooring are designed together
+            # (WISDEM's system_structural_mass holds hull, ballast and turbine, but not the mooring)
+            if modeling_options["flags"]["floating"]:
+                self.add_subsystem('floating_post', om.ExecComp('hull_mooring_mass = platform_hull_mass + mooring_mass',
+                                                                hull_mooring_mass={'units': 'kg'},
+                                                                platform_hull_mass={'units': 'kg'},
+                                                                mooring_mass={'units': 'kg'}))
+                self.connect('floatingse.platform_hull_mass', 'floating_post.platform_hull_mass')
+                self.connect('floatingse.mooring_mass',       'floating_post.mooring_mass')
+
             if modeling_options['WISDEM']['RotorSE']['flag']: 
                 self.add_subsystem('rlds_post',      RotorLoadsDeflStrainsWEIS(modeling_options = modeling_options, opt_options = opt_options))
 
@@ -1304,6 +1314,13 @@ class WindPark(om.Group):
                     self.connect(f'{ptfm_data_source}.platform_total_center_of_mass',   'aeroelastic_qblade.platform_total_center_of_mass')
                     self.connect(f'{ptfm_data_source}.platform_I_total',                'aeroelastic_qblade.platform_I_total')
                     self.connect(f'{ptfm_data_source}.platform_displacement',           'aeroelastic_qblade.platform_displacement')
+                    if not modeling_options['General']['qblade_configuration']['export_variable_ballast']:
+                        if modeling_options['RAFT']['flag']:
+                            raise ValueError("qblade_configuration: export_variable_ballast = False needs FloatingSE as platform data source, not RAFT")
+                        # Platform mass properties without the balancing variable ballast, plus the ballast itself for the log
+                        for var in ['platform_hull_mass', 'platform_ballast_mass', 'platform_hull_center_of_mass', 'platform_I_hull',
+                                    'variable_ballast_mass', 'variable_center_of_mass']:
+                            self.connect(f'floatingse.{var}', f'aeroelastic_qblade.{var}')
                     self.connect('floating.transition_node',                            'aeroelastic_qblade.transition_node')
                     self.connect('floatingse.platform_nodes',                           'aeroelastic_qblade.platform_nodes')
                     self.connect('floatingse.platform_elem_n1',                         'aeroelastic_qblade.platform_elem_n1')
@@ -1463,15 +1480,9 @@ class WindPark(om.Group):
                     self.connect('blade.interp_airfoils.r_thick_interp',    'sonata.r_thick')
                     # self.connect('airfoils.name',                           'sonata.airfoils_name')
                     self.connect('blade.opt_var.af_position',               'sonata.airfoils_position')
-                    spars_tereinf = modeling_options["WISDEM"]["RotorSE"]["spars_tereinf"]
-                    self.connect("blade.opt_var.s_opt_layer_%d"%spars_tereinf[0], "sonata.s_opt_spar_cap_ss")
-                    self.connect("blade.opt_var.s_opt_layer_%d"%spars_tereinf[1], "sonata.s_opt_spar_cap_ps")
-                    self.connect('blade.opt_var.layer_%d_opt'%spars_tereinf[0],   'sonata.spar_cap_ss_opt')
-                    self.connect('blade.opt_var.layer_%d_opt'%spars_tereinf[1],   'sonata.spar_cap_ps_opt')
-                    self.connect("blade.opt_var.s_opt_layer_%d"%spars_tereinf[2], "sonata.s_opt_te_ss")
-                    self.connect("blade.opt_var.s_opt_layer_%d"%spars_tereinf[3], "sonata.s_opt_te_ps")
-                    self.connect('blade.opt_var.layer_%d_opt'%spars_tereinf[2],   'sonata.te_ss_opt')
-                    self.connect('blade.opt_var.layer_%d_opt'%spars_tereinf[3],   'sonata.te_ps_opt')
+                    self.connect('blade.ps.layer_thickness_param',                 'sonata.layer_thickness')
+                    self.connect('blade.internal_structure_2d_fem.layer_start_nd', 'sonata.layer_start_nd')
+                    self.connect('blade.internal_structure_2d_fem.layer_end_nd',   'sonata.layer_end_nd')
                     
                     # self.connect('blade.internal_structure_2d_fem.web_offset_y_pa',     'sonata.2d_fem_web_offset_y_pa')
                     # self.connect('blade.internal_structure_2d_fem.web_start_nd',        'sonata.2d_fem_web_start_nd')
