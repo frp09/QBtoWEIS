@@ -54,6 +54,7 @@ import fatpack
 from openfast_io.FAST_reader import InputReader_OpenFAST
 
 from weis.aeroelasticse.QBlade_writer         import InputWriter_QBlade
+from wisdem.fixed_bottomse.monopile          import NPTS_SOIL
 import weis.aeroelasticse.QBlade_wrapper as qbwrap
 import random
 import base64
@@ -76,6 +77,24 @@ def make_coarse_grid(s_grid, diam):
             s_coarse.append(s_grid[k+1])
     s_coarse.append(s_grid[-1])
     return np.array(s_coarse)
+
+def _append_rows(table, rows):
+    """Append to a table of qb_vt, which is stored as one array per column."""
+    for key, values in rows.items():
+        table[key] = np.r_[table[key], values]
+
+
+def _tube_element(element_id, d, t, E, G, rho):
+    """Columns of one flexible substructure element with a circular hollow section."""
+    area = np.pi / 4.0 * (d**2 - (d - 2 * t)**2)
+    inertia = np.pi / 64.0 * (d**4 - (d - 2 * t)**4)
+    radius_of_gyration = np.sqrt(inertia / area)
+    return {'SubElemElemID': element_id, 'SubElemMASSD': rho * area, 'SubElemEIx': E * inertia,
+            'SubElemEIy': E * inertia, 'SubElemEA': E * area, 'SubElemGJ': G * 2 * inertia, 'SubElemGA': G * area,
+            'SubElemRGX': radius_of_gyration, 'SubElemRGY': radius_of_gyration, 'SubElemDIA': d,
+            'SubElemKSX': 0.5, 'SubElemKSY': 0.5, 'SubElemDAMP': 0.01, 'SubElemSTRPIT': 0,
+            'SubElemXCM': 0, 'SubElemYCM': 0, 'SubElemXCE': 0, 'SubElemYCE': 0, 'SubElemXCS': 0, 'SubElemYCS': 0}
+
 
 class QBLADELoadCases(ExplicitComponent):
     def initialize(self):
@@ -283,6 +302,9 @@ class QBLADELoadCases(ExplicitComponent):
                 self.add_input('gravity_foundation_mass',   val=0.0,                        units='kg')
                 self.add_input('gravity_foundation_I',      val=np.zeros(3),                units='kg*m**2')
                 monlen = max(0, n_height_mon-1)
+                if modopt['WISDEM']['FixedBottomSE']['soil_springs']:
+                    self.add_input('soil_z_k', val=np.zeros(NPTS_SOIL), units='N/m', desc='depths [m], negative below mudline; WISDEM labels this output N/m')
+                    self.add_input('soil_k', val=np.zeros((NPTS_SOIL, 6)), units='N/m', desc='WISDEM soil springs: x, theta_x, y, theta_y, z, theta_z')
                 monlen_full = max(0, n_full_mon-1)
 
             # QBladeOcean Substructure floating platform inputs
@@ -1874,6 +1896,11 @@ class QBLADELoadCases(ExplicitComponent):
                     qb_vt['QBladeOcean']['HyCoID_submem']
                 ).astype(np.int_)
         
+        # As in WISDEM, a gravity foundation takes precedence: the base stays clamped
+        fixed = modopt['WISDEM'].get('FixedBottomSE', {})
+        if modopt['flags']['monopile'] and fixed.get('soil_springs') and not fixed.get('gravity_foundation'):
+            self._add_soil_springs(qb_vt, inputs)
+
         # Tower inputs for rigid simulations
         if qb_vt['Turbine']['NOSTRUCTURE']:
             qb_vt['Turbine']['ROTORCONE'] = round(inputs['cone'][0], precision) 
@@ -1956,6 +1983,62 @@ class QBLADELoadCases(ExplicitComponent):
             qb_vt['QSim']['FILTERFILE'] = os.path.join('QB_FILTERFILE.txt')
 
         return qb_vt
+
+    def _add_soil_springs(self, qb_vt, inputs):
+        """Replace the mudline clamp of a monopile with the soil model of WISDEM (FixedBottomSE.soil_springs):
+        the buried pile, with a spring to ground at each of its nodes. Everything is appended, so the
+        numbering of the joints and members above the mudline (and of their sensors) does not change."""
+        ocean = qb_vt['QBladeOcean']
+        depth = -inputs['soil_z_k'][0]
+        z = inputs['monopile_z_full'] - inputs['monopile_z_full'][0] - depth  # from the mudline
+        z = z[z <= 0.1]
+        k = np.column_stack([np.interp(z, inputs['soil_z_k'], inputs['soil_k'][:, i]) for i in range(6)])
+        k = k[:, [0, 2, 4, 1, 3, 5]]  # to the order of the QBlade DoF: x, y, z, theta_x, theta_y, theta_z
+        k[1:, 2] = 0.0  # as in WISDEM, the vertical support is at the pile base only
+
+        n_buried = len(z) - 1
+
+        # The embedment is the first monopile section (WISDEM diameters are per section end, thicknesses per section).
+        # It has one wall thickness; all buried members share one element, so it must not taper either.
+        d, t = inputs['monopile_outer_diameter'][0], inputs['monopile_wall_thickness'][0]
+        if not np.isclose(inputs['monopile_outer_diameter'][1], d):
+            raise ValueError('QBlade soil springs need a constant diameter over the embedded length of the monopile.')
+
+        joints = ocean['NJoints'] + 1 + np.arange(n_buried)
+        nodes = np.r_[joints, ocean['JointID'][0]]  # pile base to mudline
+        _append_rows(ocean, {'JointID': joints, 'Jointxi': np.zeros(n_buried), 'Jointyi': np.zeros(n_buried),
+                             'Jointzi': z[:-1]})
+        ocean['NJoints'] += n_buried
+
+        # The buried pile has no hydrodynamics or buoyancy
+        element = len(ocean['SubElemElemID']) + 1
+        E, G, rho = (inputs[name][0] for name in ('monopile_E', 'monopile_G', 'monopile_rho'))
+        _append_rows(ocean, _tube_element(element, d, t, E, G, rho))
+        ocean['NElements'] = ocean['SubElemElemID']
+
+        members = ocean['NSubMembers'] + 1 + np.arange(n_buried)
+        new_members = {'MemID': members, 'Jnt1ID': nodes[:-1], 'Jnt2ID': nodes[1:], 'ElmID': np.full(n_buried, element),
+                       'ElmDsc': np.ones(n_buried), 'MemberName': [f'buried_{i}' for i in range(n_buried)]}
+        for key in ('ElmRot', 'HyCoID', 'HyCoID_submem', 'IsBuoy', 'MaGrID', 'FldArea'):
+            if key in ocean:
+                new_members[key] = np.zeros(n_buried, dtype=int)
+        _append_rows(ocean, new_members)
+        ocean['NSubMembers'] += n_buried
+
+        # A spring curve acts on every constrained DoF of its row, so: one row and one curve per node and DoF.
+        # DoF without stiffness stay free.
+        rows = [(joint, dof, k[i, dof]) for i, joint in enumerate(nodes) for dof in range(6) if k[i, dof] > 0.0]
+        ocean['SpringStiffness'] = [stiffness for _, _, stiffness in rows]
+        keep = np.asarray(ocean['SubConstr_Ground']) == 0  # the transition piece connection
+        columns = {'SubConstr_JntID': [joint for joint, _, _ in rows], 'SubConstr_Jnt2ID': [0] * len(rows),
+                   'SubConstr_TP': [0] * len(rows), 'SubConstr_Ground': [1] * len(rows),
+                   'SubConstr_Spring': range(1, len(rows) + 1)}
+        for i, name in enumerate(('tX', 'tY', 'tZ', 'rX', 'rY', 'rZ')):
+            columns[f'SubConstr_DoF_{name}'] = [int(dof == i) for _, dof, _ in rows]
+        for key, values in columns.items():
+            ocean[key] = np.r_[np.asarray(ocean[key])[keep], list(values)].astype(int)
+        ocean['NSubConstr'] = int(keep.sum()) + len(rows)
+        ocean['SubConstr_ID'] = np.arange(1, ocean['NSubConstr'] + 1)
 
     def run_QBLADE(self, inputs, discrete_inputs, qb_vt):
         modopt          = self.options['modeling_options']
@@ -3553,8 +3636,8 @@ class QBLADELoadCases(ExplicitComponent):
         z_full = inputs['monopile_z_full']
         z_sec, _ = util.nodal2sectional(z_full)
         mudline = self._monopile_mudline_z(inputs)
-        # Sensors span only the exposed pile; embedded nodes have no QBlade
-        # load solution. Extend the mudline loads below the rigid support.
+        # Sensors span only the exposed pile, whether the model is clamped at the mudline or
+        # continues below it on soil springs. The embedded sections get the mudline loads.
         z = np.clip((z_sec - mudline) / (z_full[-1] - mudline), 0.0, 1.0)
 
         # The output reader already converts forces/moments to kN/kN*m.
@@ -3795,7 +3878,7 @@ class QBLADELoadCases(ExplicitComponent):
         """Load channels for the monopile instance of TowerFatiguePostFrame.
 
         Positions are normalized from the pile base (0) to the top (1), as for the tower.
-        QBlade has no loads for the embedded pile, so its sections are given the mudline
+        There are no QBlade sensors on the embedded pile, so its sections are given the mudline
         loads, as for the strength checks in get_monopile_loading.
         """
         mud = (mudline - z_full[0]) / (z_full[-1] - z_full[0])

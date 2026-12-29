@@ -893,6 +893,14 @@ class InputWriter_QBlade(object):
                     f.write(" ".join(ln) + '\n')
                 f.write('\n')
 
+            springs = self.qb_vt['QBladeOcean'].get('SpringStiffness', [])
+            if len(springs):  # linear springs, referenced by ID in the Spring column of SUBCONSTRAINTS
+                f.write('NLSPRINGDAMPERS\n')
+                f.write('ElemID Type     displacement [m, rad] / force [N, Nm] pairs\n')
+                for i, k in enumerate(springs):
+                    f.write(f'{i + 1:<6d} spring   -1.0 {-k:.6e}   1.0 {k:.6e}\n')
+                f.write('\n')
+
             f.write('SUBCONSTRAINTS\n')
             f.write('ID         JntID      Jnt2ID     TP         Ground     Spring     DoF_tX     DoF_tY     DoF_tZ     DoF_rX     DoF_rY     DoF_rZ\n')
             for i in range(self.qb_vt['QBladeOcean']['NSubConstr']):

@@ -27,7 +27,7 @@ import struct as st
 import yaml
 
 
-max_retries = 5 # Number of retries for creating an instance in case license is not validaded by the server
+max_retries = 12 # Number of retries for creating an instance in case license is not validaded by the server
 
 def qblade_sil(QBlade_dll, QBLADE_runDirectory, sim, channels, store_qprs, out_file_format, qb_inumber, cl_device, cl_group_size):
     bsim = sim.encode("utf-8")
@@ -43,9 +43,9 @@ def qblade_sil(QBlade_dll, QBLADE_runDirectory, sim, channels, store_qprs, out_f
             break
         else:
             print(f"Attempt {attempt + 1} failed for {sim}.")
-            time.sleep(1)
+            time.sleep(5 * (attempt + 1))  # the license server can be busy for minutes
     if not success:
-        raise RuntimeError("Failed to create instance after 5 attempts.")
+        raise RuntimeError(f"Failed to create instance after {max_retries} attempts.")
     
     QBLIB.setOmpNumThreads(1)
     QBLIB.loadSimDefinition(bsim)
