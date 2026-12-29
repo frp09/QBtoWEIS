@@ -1294,6 +1294,9 @@ class WindPark(om.Group):
                     self.connect('fixedse.member.E',                'aeroelastic_qblade.monopile_E')
                     self.connect('fixedse.member.G',                'aeroelastic_qblade.monopile_G')
                     self.connect('fixedse.member.rho',              'aeroelastic_qblade.monopile_rho')
+                    if modeling_options['WISDEM']['FixedBottomSE']['soil_springs']:
+                        self.connect('fixedse.soil.z_k',            'aeroelastic_qblade.soil_z_k')
+                        self.connect('fixedse.soil.k',              'aeroelastic_qblade.soil_k')
                 
                 if modeling_options['flags']['floating']:
                     if modeling_options['RAFT']['flag']:
